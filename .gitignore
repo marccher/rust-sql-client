@@ -1,0 +1,10 @@
+# Build
+/target
+
+# Credenziali ORA_*
+.env
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
