@@ -75,11 +75,7 @@ pub fn show(
             let id = conn.id;
             let schema = sessions.get(&id);
             let dot = if schema.is_some() { "⏺" } else { "○" };
-            let color = if schema.is_some() {
-                egui::Color32::from_rgb(0x4c, 0xaf, 0x50)
-            } else {
-                ui.visuals().text_color()
-            };
+            let color = conn.egui_color().unwrap_or_else(|| ui.visuals().text_color());
             let title = egui::RichText::new(format!("{dot} {}", conn.name)).color(color);
 
             let resp = egui::CollapsingHeader::new(title)

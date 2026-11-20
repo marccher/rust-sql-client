@@ -140,7 +140,7 @@ pub fn grid_cell(ui: &egui::Ui, bg: Option<egui::Color32>) {
     }
 }
 
-/// Cella d'intestazione: sfondo, separatore verticale leggero e linea rossa sotto.
+/// Cella d'intestazione: sfondo, separatore verticale leggero e linea grigia sotto.
 fn header_cell(ui: &egui::Ui, pal: &Palette) {
     let rect = ui.max_rect();
     let p = ui.painter();
@@ -151,7 +151,7 @@ fn header_cell(ui: &egui::Ui, pal: &Palette) {
     );
     p.line_segment(
         [rect.left_bottom(), rect.right_bottom()],
-        egui::Stroke::new(2.0, egui::Color32::from_rgb(0xc9, 0x3b, 0x32)),
+        egui::Stroke::new(1.0, pal.grid),
     );
 }
 
