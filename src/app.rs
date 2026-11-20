@@ -269,9 +269,17 @@ impl SqlClientApp {
         } else {
             tab.result.as_ref().is_some_and(|r| r.source_table.is_some())
         };
+        // ORDER BY sulla query intera: l'ordinamento vale per tutte le righe, non solo la pagina.
+        let order_by = tab.sort.and_then(|(c, asc)| {
+            let name = tab.result.as_ref()?.columns.get(c)?.replace('"', "\"\"");
+            Some(format!(" ORDER BY \"{name}\" {}", if asc { "ASC" } else { "DESC" }))
+        });
         let offset = match sql {
             None => tab.result.as_ref().map_or(0, |r| r.rows.len()),
             Some(sql) => {
+                if tab.executed_sql != sql {
+                    tab.sort = None;
+                }
                 tab.executed_sql = sql;
                 tab.result = None;
                 tab.selected_row = None;
@@ -286,7 +294,6 @@ impl SqlClientApp {
         }
         let sql = tab.executed_sql.clone();
         let conn = tab.conn;
-
         let pool = match self.pool_for(conn) {
             Ok(p) => p,
             Err(e) => {
@@ -312,13 +319,17 @@ impl SqlClientApp {
             let start = Instant::now();
             // Prima la versione con ROWID (risultato modificabile); se non
             // funziona (vista, query complessa) si ripiega sulla query originale.
+            let sorted = |q: &str| match &order_by {
+                Some(o) => format!("SELECT * FROM ({}){o}", q.trim().trim_end_matches(';').trim_end()),
+                None => q.to_string(),
+            };
             let exec = |conn: &mut dyn DbConnection| -> Result<QueryResult, DbError> {
                 if cancelled.load(Ordering::Relaxed) {
                     return Err(DbError::Query("interrotta".into()));
                 }
                 *cancel.lock().unwrap() = conn.interrupter();
                 if want_edit && let Some((table, rewritten)) = edit::rewrite_for_edit(&sql) {
-                    match conn.execute_query(&rewritten, offset, PAGE_SIZE) {
+                    match conn.execute_query(&sorted(&rewritten), offset, PAGE_SIZE) {
                         Ok(mut page) => {
                             edit::extract_rowids(&mut page, table);
                             return Ok(page);
@@ -327,7 +338,7 @@ impl SqlClientApp {
                         Err(_) => {}
                     }
                 }
-                conn.execute_query(&sql, offset, PAGE_SIZE)
+                conn.execute_query(&sorted(&sql), offset, PAGE_SIZE)
             };
             let outcome = if manual {
                 with_tx_conn(&slot, &pool, |conn| {
@@ -1091,6 +1102,7 @@ fn show_results(ui: &mut egui::Ui, tab: &mut QueryTab, action: &mut Option<Actio
 
     match tab.view {
         ResultView::Grid => {
+            let sort_before = tab.sort;
             let (near_end, clicked, dbl) =
                 render_results_table(
                 ui,
@@ -1102,7 +1114,11 @@ fn show_results(ui: &mut egui::Ui, tab: &mut QueryTab, action: &mut Option<Actio
                     editing: &mut tab.editing,
                     sel: &mut tab.sel_cell,
                 }),
+                Some(&mut tab.sort),
             );
+            if tab.sort != sort_before {
+                *action = Some(Action::Run(tab.executed_sql.clone()));
+            }
             if clicked.is_some() {
                 tab.selected_row = clicked;
             }
@@ -1624,7 +1640,7 @@ impl eframe::App for SqlClientApp {
                                 }
                                 Some(Ok(r)) => {
                                     let mut open_cell = None;
-                                    render_results_table(ui, r, None, &mut open_cell, None);
+                                    render_results_table(ui, r, None, &mut open_cell, None, None);
                                     if let Some((row, c)) = open_cell {
                                         tab.viewer =
                                             make_viewer(r, None, None, r.columns[c].clone(), row, c);
@@ -1851,6 +1867,7 @@ fn schema_section_ui(
             editing: &mut state.editing,
             sel: &mut state.sel,
         }),
+        None,
     );
     if clicked.is_some() {
         state.selected_row = clicked;
