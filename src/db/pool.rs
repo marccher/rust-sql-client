@@ -191,6 +191,8 @@ mod tests {
                 columns: vec![],
                 rows: vec![],
                 has_more: false,
+                message: None,
+                ..Default::default()
             })
         }
         fn is_alive(&mut self) -> bool {

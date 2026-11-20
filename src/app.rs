@@ -1,51 +1,79 @@
+use crate::completion;
+use crate::completion_ui::{self, Popup};
+use crate::conn_dialog::{ConnDialog, DialogEvent};
+use crate::connections::{self, Store};
 use crate::db::oracle::OracleConnection;
 use crate::db::pool::ConnectionPool;
-use crate::db::{ConnectionConfig, QueryResult};
-use crate::tab::{PAGE_SIZE, QueryStatus, QueryTab};
-use egui_code_editor::{CodeEditor, ColorTheme, Syntax};
+use crate::edit::{self, Edits};
+use crate::db::{DbConnection, DbError, QueryResult};
+use crate::navigator::{self, NavAction, NavState};
+use crate::object_sql;
+use crate::schema::Schema;
+use crate::schema_edit;
+use crate::sql_split;
+use crate::workspace::{SavedTab, Workspace};
+use crate::tab::{
+    ObjectInfo, PAGE_SIZE, QueryStatus, QueryTab, ResultView, SchemaState, Section, TabKind, TxConn,
+    ValueViewer,
+};
+use crate::view::{
+    DBEAVER_DARK, DBEAVER_THEME, cell_text, dbeaver_visuals, palette, render_record,
+    render_results_table, show_value_viewer,
+};
+use crate::editor_tools;
+use egui_code_editor::{CodeEditor, Syntax};
+
+fn byte_of(s: &str, char_idx: usize) -> usize {
+    s.char_indices().nth(char_idx).map_or(s.len(), |(b, _)| b)
+}
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-/// Quante query possono girare insieme (una connessione ciascuna).
+/// Quante query possono girare insieme per connessione (una connessione ciascuna).
 const POOL_MAX_CONNECTIONS: usize = 4;
 const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Una connessione libera da più di così viene chiusa; alla richiesta
 /// successiva se ne apre una nuova.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const AUX_MAX_ROWS: usize = 50_000;
+const FONT_SIZE: f32 = 13.0;
 
-#[derive(Clone, Copy)]
 enum Action {
-    Run,
+    Run(String),
     LoadMore,
+    Commit,
+    Rollback,
+    SetManualTx(bool),
+    SaveEdits,
+    SaveSchema(Section),
+    Cancel,
+    Export(crate::export::ExportFormat),
+    CancelExport,
 }
 
 pub struct SqlClientApp {
     tabs: Vec<QueryTab>,
     active_tab: usize,
     next_tab_id: u64,
-    pool: Arc<ConnectionPool>,
+    store: Store,
+    /// Una "sessione" (pool + metadati) per connessione usata.
+    sessions: HashMap<u64, Schema>,
+    session_errors: HashMap<u64, String>,
+    nav: NavState,
+    dialog: ConnDialog,
     syntax: Syntax,
+    dark: bool,
+    completion: Option<Popup>,
+    last_saved: Workspace,
 }
 
 impl SqlClientApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
-        let config = ConnectionConfig {
-            host: std::env::var("ORA_HOST").unwrap_or_default(),
-            port: std::env::var("ORA_PORT")
-                .ok()
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(1521),
-            service_name: std::env::var("ORA_SERVICE").unwrap_or_default(),
-            username: std::env::var("ORA_USER").unwrap_or_default(),
-            password: std::env::var("ORA_PASSWORD").unwrap_or_default(),
-        };
-
-        let pool = ConnectionPool::new(
-            config,
-            POOL_MAX_CONNECTIONS,
-            POOL_IDLE_TIMEOUT,
-            Box::new(OracleConnection::connect),
-        );
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        install_table_font(&cc.egui_ctx);
+        let store = Store::load();
+        let first = store.connections.first().map(|c| c.id);
 
         // Costruita una volta sola (non a ogni frame).
         let mut syntax = Syntax::sql().with_case_sensitive(false);
@@ -54,74 +82,662 @@ impl SqlClientApp {
             "LOOP", "REGEXP_LIKE", "ROWNUM", "FETCH", "OFFSET",
         ]);
 
+        let ws = Workspace::load();
+        let mut tabs: Vec<QueryTab> = ws
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let mut tab = QueryTab::new(i as u64 + 1, format!("Tab {}", i + 1));
+                tab.conn = t.conn.filter(|c| store.get(*c).is_some());
+                tab.sql = t.sql.clone();
+                tab
+            })
+            .collect();
+        if tabs.is_empty() {
+            let mut first_tab = QueryTab::new(1, "Tab 1");
+            first_tab.conn = first;
+            tabs.push(first_tab);
+        }
+        let next_tab_id = tabs.len() as u64 + 1;
+        let active_tab = ws.active.min(tabs.len() - 1);
+        let dark = ws.dark;
+        apply_theme(&cc.egui_ctx, dark);
+        if ws.zoom >= 0.5 && ws.zoom <= 4.0 {
+            cc.egui_ctx.set_zoom_factor(ws.zoom);
+        }
+
+        let mut dialog = ConnDialog::default();
+        if store.connections.is_empty() {
+            dialog.open_new();
+        }
+
         Self {
-            tabs: vec![QueryTab::new(1, "Tab 1")],
-            active_tab: 0,
-            next_tab_id: 2,
-            pool,
+            tabs,
+            active_tab,
+            next_tab_id,
+            nav: NavState {
+                selected_conn: first,
+                ..Default::default()
+            },
+            store,
+            sessions: HashMap::new(),
+            session_errors: HashMap::new(),
+            dialog,
             syntax,
+            dark,
+            completion: None,
+            last_saved: ws,
         }
     }
 
-    fn new_tab(&mut self) {
+    /// Crea la sessione (il pool si connette al primo uso, non qui).
+    fn connect(&mut self, id: u64) {
+        self.session_errors.remove(&id);
+        let Some(conn) = self.store.get(id) else {
+            return;
+        };
+        match connections::get_password(id) {
+            Ok(pw) => {
+                let pool = ConnectionPool::new(
+                    conn.config_with(pw),
+                    POOL_MAX_CONNECTIONS,
+                    POOL_IDLE_TIMEOUT,
+                    Box::new(OracleConnection::connect),
+                );
+                self.sessions.insert(id, Schema::new(pool));
+            }
+            Err(e) => {
+                self.session_errors.insert(id, e);
+            }
+        }
+    }
+
+    fn pool_for(&mut self, conn: Option<u64>) -> Result<Arc<ConnectionPool>, String> {
+        let id = conn.ok_or("Seleziona una connessione per questo tab")?;
+        if !self.sessions.contains_key(&id) && !self.session_errors.contains_key(&id) {
+            self.connect(id);
+        }
+        match self.sessions.get(&id) {
+            Some(s) => Ok(Arc::clone(s.pool())),
+            None => Err(self
+                .session_errors
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| "Connessione non disponibile".into())),
+        }
+    }
+
+    fn drop_session(&mut self, id: u64) {
+        self.sessions.remove(&id);
+        self.session_errors.remove(&id);
+    }
+
+    fn new_tab(&mut self, conn: Option<u64>, sql: Option<String>) {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        self.tabs.push(QueryTab::new(id, format!("Tab {id}")));
+        let mut tab = QueryTab::new(id, format!("Tab {id}"));
+        tab.conn = conn.or(self.nav.selected_conn);
+        if let Some(sql) = sql {
+            tab.sql = sql;
+        }
+        self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
     }
 
-    fn close_tab(&mut self, idx: usize) {
-        if self.tabs.len() == 1 {
+    fn open_object(&mut self, conn: u64, object_type: &str, name: &str) {
+        let existing = self.tabs.iter().position(|t| {
+            t.conn == Some(conn)
+                && matches!(&t.kind, TabKind::Object(o) if o.object_type == object_type && o.name == name)
+        });
+        if let Some(i) = existing {
+            self.active_tab = i;
             return;
         }
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let mut tab = QueryTab::new(id, name);
+        tab.conn = Some(conn);
+        tab.kind = TabKind::Object(ObjectInfo {
+            object_type: object_type.to_string(),
+            name: name.to_string(),
+        });
+        if object_sql::has_data(object_type) {
+            tab.section = Section::Data;
+            tab.auto_run = true;
+        } else {
+            tab.section = Section::Ddl;
+        }
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+    }
+
+    /// Salva i tab di query (non gli oggetti) quando qualcosa è cambiato.
+    fn save_workspace(&mut self, ctx: &egui::Context) {
+        let mut ws = Workspace {
+            dark: self.dark,
+            zoom: ctx.zoom_factor(),
+            ..Default::default()
+        };
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if matches!(tab.kind, TabKind::Query) {
+                if i == self.active_tab {
+                    ws.active = ws.tabs.len();
+                }
+                ws.tabs.push(SavedTab {
+                    conn: tab.conn,
+                    sql: tab.sql.clone(),
+                });
+            }
+        }
+        if ws != self.last_saved {
+            if ws.save().is_ok() {
+                self.last_saved = ws;
+            }
+        }
+    }
+
+    fn close_tab(&mut self, idx: usize) {
+        // Il drop della connessione manuale la chiude: modifiche non
+        // confermate annullate.
         self.tabs.remove(idx);
+        if self.tabs.is_empty() {
+            self.new_tab(None, None);
+            return;
+        }
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
     }
 
-    /// Lancia una pagina su un thread di lavoro. `load_more = false` è
-    /// "Esegui" (riparte da zero), `true` è "Carica altre" (riparte da dove
-    /// sei arrivato). In entrambi i casi la connessione torna nel pool appena
-    /// la pagina è letta: nessun tab tiene una connessione occupata.
-    fn start_query(&mut self, ctx: &egui::Context, tab_idx: usize, load_more: bool) {
+    /// Lancia una pagina su un thread di lavoro. `Some(sql)` è "Esegui"
+    /// (riparte da zero), `None` è "Carica altre" (riparte da dove sei
+    /// arrivato, sulla stessa query). In entrambi i casi la connessione torna
+    /// nel pool appena la pagina è letta: nessun tab tiene una connessione occupata.
+    fn start_query(&mut self, ctx: &egui::Context, tab_idx: usize, sql: Option<String>) {
         let tab = &mut self.tabs[tab_idx];
         if matches!(tab.status, QueryStatus::Running) {
             return;
         }
 
-        let offset = if load_more {
-            tab.result.as_ref().map_or(0, |r| r.rows.len())
+        let is_run = sql.is_some();
+        let want_edit = if is_run {
+            match &tab.kind {
+                TabKind::Query => true,
+                TabKind::Object(i) => i.object_type == "TABLE",
+            }
         } else {
-            tab.executed_sql = tab.sql.clone();
-            tab.result = None;
-            0
+            tab.result.as_ref().is_some_and(|r| r.source_table.is_some())
+        };
+        let offset = match sql {
+            None => tab.result.as_ref().map_or(0, |r| r.rows.len()),
+            Some(sql) => {
+                tab.executed_sql = sql;
+                tab.result = None;
+                tab.selected_row = None;
+                tab.edits = Edits::default();
+                tab.editing = None;
+                tab.sel_cell = None;
+                0
+            }
         };
         if tab.executed_sql.trim().is_empty() {
             return;
         }
-
         let sql = tab.executed_sql.clone();
-        let pool = Arc::clone(&self.pool);
+        let conn = tab.conn;
+
+        let pool = match self.pool_for(conn) {
+            Ok(p) => p,
+            Err(e) => {
+                self.tabs[tab_idx].status = QueryStatus::Error(e);
+                return;
+            }
+        };
+
+        let tab = &mut self.tabs[tab_idx];
         let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel();
         tab.pending = Some(rx);
         tab.status = QueryStatus::Running;
 
+        let manual = tab.manual_tx;
+        let slot = Arc::clone(&tab.tx_conn);
+        let dirty = Arc::clone(&tab.dirty);
+        let cancel = Arc::clone(&tab.cancel);
+        let cancelled = Arc::clone(&tab.cancelled);
+        cancelled.store(false, Ordering::Relaxed);
+
         std::thread::spawn(move || {
             let start = Instant::now();
-            let outcome = pool
-                .acquire(POOL_ACQUIRE_TIMEOUT)
-                .and_then(|mut conn| conn.execute_query(&sql, offset, PAGE_SIZE))
-                .map(|page| (page, start.elapsed().as_millis()))
-                .map_err(|e| e.to_string());
+            // Prima la versione con ROWID (risultato modificabile); se non
+            // funziona (vista, query complessa) si ripiega sulla query originale.
+            let exec = |conn: &mut dyn DbConnection| -> Result<QueryResult, DbError> {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(DbError::Query("interrotta".into()));
+                }
+                *cancel.lock().unwrap() = conn.interrupter();
+                if want_edit && let Some((table, rewritten)) = edit::rewrite_for_edit(&sql) {
+                    match conn.execute_query(&rewritten, offset, PAGE_SIZE) {
+                        Ok(mut page) => {
+                            edit::extract_rowids(&mut page, table);
+                            return Ok(page);
+                        }
+                        Err(e) if !is_run || cancelled.load(Ordering::Relaxed) => return Err(e),
+                        Err(_) => {}
+                    }
+                }
+                conn.execute_query(&sql, offset, PAGE_SIZE)
+            };
+            let outcome = if manual {
+                with_tx_conn(&slot, &pool, |conn| {
+                    let page = exec(conn)?;
+                    if page.message.is_some() {
+                        dirty.store(true, Ordering::Relaxed);
+                    }
+                    Ok(page)
+                })
+            } else {
+                pool.acquire(POOL_ACQUIRE_TIMEOUT)
+                    .and_then(|mut conn| exec(&mut *conn))
+            }
+            .map(|page| (page, start.elapsed().as_millis()))
+            .map_err(|e| e.to_string());
+            *cancel.lock().unwrap() = None;
+            let was_cancelled = cancelled.load(Ordering::Relaxed);
+            // Connessione chiusa a forza: la transazione manuale è persa.
+            let forced = was_cancelled
+                && matches!(&outcome, Err(e) if !e.contains("ORA-01013") && !e.contains("interrotta"));
+            if forced && manual {
+                *slot.lock().unwrap() = None;
+                dirty.store(false, Ordering::Relaxed);
+            }
+            let outcome = if was_cancelled && outcome.is_err() {
+                Err(if forced && manual {
+                    "Query interrotta: il server non ha risposto, connessione chiusa e transazione annullata".to_string()
+                } else {
+                    "Query interrotta: nessuna modifica è stata confermata da questa istruzione".to_string()
+                })
+            } else {
+                outcome
+            };
             let _ = tx.send(outcome);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Chiede il file di destinazione e avvia l'esportazione dell'intera query.
+    fn start_export(&mut self, ctx: &egui::Context, tab_idx: usize, fmt: crate::export::ExportFormat) {
+        let tab = &self.tabs[tab_idx];
+        if tab.export.is_some() || tab.executed_sql.trim().is_empty() {
+            return;
+        }
+        let sql = tab.executed_sql.trim().trim_end_matches(';').trim_end().to_string();
+        let conn = tab.conn;
+        let default_name = match &tab.kind {
+            TabKind::Object(o) => o.name.clone(),
+            TabKind::Query => "risultato".to_string(),
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{default_name}.{}", fmt.extension()))
+            .add_filter(fmt.extension(), &[fmt.extension()])
+            .save_file()
+        else {
+            return;
+        };
+        match self.pool_for(conn) {
+            Ok(pool) => {
+                let tab = &mut self.tabs[tab_idx];
+                tab.export_msg = None;
+                tab.export = Some(crate::export::start(pool, sql, fmt, path, ctx.clone()));
+            }
+            Err(e) => self.tabs[tab_idx].export_msg = Some(Err(e)),
+        }
+    }
+
+    /// Chiede al database di annullare l'istruzione in corso (ORA-01013).
+    fn cancel_query(&mut self, tab_idx: usize) {
+        let tab = &self.tabs[tab_idx];
+        tab.cancelled.store(true, Ordering::Relaxed);
+        let Some(interrupt) = tab.cancel.lock().unwrap().clone() else {
+            return;
+        };
+        interrupt(false);
+        // Se il server non risponde all'interruzione (es. istruzione che non
+        // legge il socket) dopo qualche secondo si chiude la connessione.
+        let slot = Arc::clone(&tab.cancel);
+        std::thread::spawn(move || {
+            for _ in 0..30 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                match slot.lock().unwrap().as_ref() {
+                    Some(cur) if Arc::ptr_eq(cur, &interrupt) => {}
+                    _ => return,
+                }
+            }
+            interrupt(true);
+        });
+    }
+
+    /// Applica le modifiche in sospeso al database. Tutto o niente: in
+    /// transazione manuale si usa un savepoint, altrimenti una transazione
+    /// dedicata confermata solo se ogni istruzione riesce.
+    fn start_save(&mut self, ctx: &egui::Context, tab_idx: usize) {
+        let tab = &self.tabs[tab_idx];
+        if matches!(tab.status, QueryStatus::Running) || tab.save_pending.is_some() {
+            return;
+        }
+        let Some(result) = &tab.result else { return };
+        let Some(table) = result.source_table.clone() else {
+            return;
+        };
+        let stmts = edit::build_statements(result, &table, &tab.edits);
+        if stmts.is_empty() {
+            return;
+        }
+        let conn = tab.conn;
+        let pool = match self.pool_for(conn) {
+            Ok(p) => p,
+            Err(e) => {
+                self.tabs[tab_idx].status = QueryStatus::Error(e);
+                return;
+            }
+        };
+        let tab = &mut self.tabs[tab_idx];
+        let manual = tab.manual_tx;
+        let slot = Arc::clone(&tab.tx_conn);
+        let dirty = Arc::clone(&tab.dirty);
+        let (tx, rx) = mpsc::channel();
+        tab.save_pending = Some(rx);
+        tab.status = QueryStatus::Running;
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let run_all = |conn: &mut dyn DbConnection| -> Result<(), DbError> {
+                for s in &stmts {
+                    let r = conn.execute_query(s, 0, 1)?;
+                    let affected = r
+                        .message
+                        .as_deref()
+                        .and_then(|m| m.split_whitespace().next())
+                        .and_then(|n| n.parse::<usize>().ok());
+                    // UPDATE/DELETE devono toccare esattamente la riga: altrimenti
+                    // è stata cambiata o cancellata da qualcun altro.
+                    if !s.starts_with("INSERT") && affected != Some(1) {
+                        return Err(DbError::Query(format!(
+                            "Una riga non esiste più o è cambiata: {s}"
+                        )));
+                    }
+                }
+                Ok(())
+            };
+            let res = if manual {
+                with_tx_conn(&slot, &pool, |conn| {
+                    conn.execute_query("SAVEPOINT edit_save", 0, 1)?;
+                    match run_all(conn) {
+                        Ok(()) => {
+                            dirty.store(true, Ordering::Relaxed);
+                            Ok(())
+                        }
+                        Err(e) => {
+                            let _ = conn.execute_query("ROLLBACK TO SAVEPOINT edit_save", 0, 1);
+                            Err(e)
+                        }
+                    }
+                })
+            } else {
+                pool.acquire(POOL_ACQUIRE_TIMEOUT).and_then(|mut conn| {
+                    conn.set_autocommit(false);
+                    let r = run_all(&mut *conn).and_then(|()| conn.commit());
+                    if r.is_err() {
+                        let _ = conn.rollback();
+                    }
+                    conn.set_autocommit(true);
+                    r
+                })
+            };
+            let _ = tx.send(res.map_err(|e| e.to_string()));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Esegue il DDL generato dalle modifiche a una sezione di struttura.
+    /// Il DDL Oracle fa commit da solo: in caso di errore ci si ferma alla
+    /// prima istruzione fallita.
+    fn start_schema_save(&mut self, ctx: &egui::Context, tab_idx: usize, section: Section) {
+        let tab = &self.tabs[tab_idx];
+        let TabKind::Object(info) = &tab.kind else {
+            return;
+        };
+        if tab.schema_pending.is_some() {
+            return;
+        }
+        let (Some(Ok(result)), Some(state)) = (tab.aux.get(&section), tab.schema.get(&section))
+        else {
+            return;
+        };
+        let stmts = match schema_edit::build(section, &info.name, result, &state.edits) {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => return,
+            Err(e) => {
+                self.tabs[tab_idx].schema_msg = Some(Err(e));
+                return;
+            }
+        };
+        let conn = tab.conn;
+        let pool = match self.pool_for(conn) {
+            Ok(p) => p,
+            Err(e) => {
+                self.tabs[tab_idx].schema_msg = Some(Err(e));
+                return;
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        self.tabs[tab_idx].schema_pending = Some(rx);
+        self.tabs[tab_idx].schema_msg = None;
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let res = pool
+                .acquire(POOL_ACQUIRE_TIMEOUT)
+                .map_err(|e| e.to_string())
+                .and_then(|mut conn| {
+                    for (i, s) in stmts.iter().enumerate() {
+                        conn.execute_query(s, 0, 1).map_err(|e| {
+                            format!("{e}\n➡ {s}\n({i} di {} istruzioni eseguite)", stmts.len())
+                        })?;
+                    }
+                    Ok(stmts.len())
+                });
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Commit o rollback sulla connessione dedicata del tab.
+    fn start_tx_end(&mut self, ctx: &egui::Context, tab_idx: usize, commit: bool) {
+        let tab = &self.tabs[tab_idx];
+        if matches!(tab.status, QueryStatus::Running) {
+            return;
+        }
+        let conn = tab.conn;
+        let Ok(pool) = self.pool_for(conn) else {
+            return;
+        };
+        let tab = &mut self.tabs[tab_idx];
+        let slot = Arc::clone(&tab.tx_conn);
+        let dirty = Arc::clone(&tab.dirty);
+        let (tx, rx) = mpsc::channel();
+        tab.pending = Some(rx);
+        tab.status = QueryStatus::Running;
+        tab.result = None;
+        tab.selected_row = None;
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let outcome = with_tx_conn(&slot, &pool, |conn| {
+                if commit { conn.commit() } else { conn.rollback() }?;
+                dirty.store(false, Ordering::Relaxed);
+                Ok(QueryResult {
+                    columns: vec![],
+                    rows: vec![],
+                    has_more: false,
+                    message: Some(if commit { "Commit eseguito" } else { "Rollback eseguito" }.into()),
+                    ..Default::default()
+                })
+            })
+            .map(|page| (page, start.elapsed().as_millis()))
+            .map_err(|e| e.to_string());
+            let _ = tx.send(outcome);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Attiva/disattiva la transazione manuale. Disattivandola la connessione
+    /// dedicata torna in auto-commit e va rilasciata al pool.
+    fn set_manual_tx(&mut self, tab_idx: usize, on: bool) {
+        let tab = &mut self.tabs[tab_idx];
+        tab.manual_tx = on;
+        if !on {
+            release_tx_conn(&tab.tx_conn);
+        }
+    }
+
+    /// Colonne o DDL di un oggetto, caricati alla prima apertura della sezione.
+    fn start_aux(&mut self, ctx: &egui::Context, tab_idx: usize, section: Section) {
+        let tab = &self.tabs[tab_idx];
+        let TabKind::Object(info) = &tab.kind else {
+            return;
+        };
+        let sql = match section {
+            Section::Ddl => object_sql::ddl_sql(&info.object_type, &info.name),
+            other => match object_sql::aux_sql(other, &info.name) {
+                Some(sql) => sql,
+                None => return,
+            },
+        };
+        let conn = tab.conn;
+        let full_ddl = (section == Section::Ddl && !object_sql::dependent_kinds(&info.object_type).is_empty())
+            .then(|| (info.object_type.clone(), info.name.clone()));
+
+        let pool = match self.pool_for(conn) {
+            Ok(p) => p,
+            Err(e) => {
+                let tab = &mut self.tabs[tab_idx];
+                match section {
+                    Section::Ddl => tab.ddl = Some(Err(e)),
+                    other => {
+                        tab.aux.insert(other, Err(e));
+                    }
+                }
+                return;
+            }
+        };
+
+        let (tx, rx) = mpsc::channel();
+        self.tabs[tab_idx].aux_pending = Some((section, rx));
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = pool
+                .acquire(POOL_ACQUIRE_TIMEOUT)
+                .map_err(|e| e.to_string())
+                .and_then(|mut c| match &full_ddl {
+                    Some((ty, name)) => full_ddl_result(&mut *c, &sql, ty, name),
+                    None => c.execute_query(&sql, 0, AUX_MAX_ROWS).map_err(|e| e.to_string()),
+                });
+            let _ = tx.send(res);
             ctx.request_repaint();
         });
     }
 
     fn poll_pending(&mut self) {
         for tab in &mut self.tabs {
+            if let Some((section, rx)) = &tab.aux_pending {
+                let section = *section;
+                let res = match rx.try_recv() {
+                    Ok(r) => Some(r),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Some(Err("Il thread di caricamento si è interrotto".to_string()))
+                    }
+                };
+                if let Some(res) = res {
+                    tab.aux_pending = None;
+                    match section {
+                        Section::Ddl => tab.ddl = Some(res.map(|r| object_sql::ddl_text(&r))),
+                        other => {
+                            let mut res = res;
+                            let is_table =
+                                matches!(&tab.kind, TabKind::Object(i) if i.object_type == "TABLE");
+                            if is_table
+                                && schema_edit::is_editable(other)
+                                && let Ok(r) = &mut res
+                            {
+                                schema_edit::mark_columns(other, r);
+                            }
+                            tab.aux.insert(other, res);
+                        }
+                    }
+                }
+            }
+
+            if let Some(rx) = &tab.schema_pending {
+                let res = match rx.try_recv() {
+                    Ok(r) => Some(r),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Some(Err("Il thread di modifica si è interrotto".to_string()))
+                    }
+                };
+                if let Some(res) = res {
+                    tab.schema_pending = None;
+                    // Anche in caso di errore parte delle istruzioni può essere
+                    // già stata eseguita (il DDL non è annullabile): si ricarica.
+                    tab.schema.clear();
+                    tab.aux.clear();
+                    tab.ddl = None;
+                    tab.auto_run = true;
+                    if let Some(schema) = tab.conn.and_then(|c| self.sessions.get(&c)) {
+                        schema.clear();
+                    }
+                    tab.schema_msg = Some(res.map(|n| format!("{n} istruzioni eseguite")));
+                }
+            }
+
+            if let Some(job) = &tab.export {
+                let done = match job.rx.try_recv() {
+                    Ok(r) => Some(r),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Some(Err("Il thread di esportazione si è interrotto".to_string()))
+                    }
+                };
+                if let Some(res) = done {
+                    tab.export_msg = Some(res.map(|n| format!("Esportate {n} righe in {}", job.path.display())));
+                    tab.export = None;
+                }
+            }
+
+            if let Some(rx) = &tab.save_pending {
+                let res = match rx.try_recv() {
+                    Ok(r) => Some(r),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Some(Err("Il thread di salvataggio si è interrotto".to_string()))
+                    }
+                };
+                if let Some(res) = res {
+                    tab.save_pending = None;
+                    match res {
+                        Ok(()) => {
+                            tab.status = QueryStatus::Idle;
+                            tab.rerun = true;
+                        }
+                        Err(e) => tab.status = QueryStatus::Error(e),
+                    }
+                }
+            }
+
             let Some(rx) = &tab.pending else {
                 continue;
             };
@@ -137,6 +753,13 @@ impl SqlClientApp {
             match msg {
                 Ok((page, elapsed_ms)) => {
                     tab.status = QueryStatus::Success { elapsed_ms };
+                    let ddl = ["CREATE", "DROP", "ALTER", "RENAME"];
+                    if page.message.is_some()
+                        && ddl.contains(&sql_split::first_word(&tab.executed_sql).as_str())
+                        && let Some(schema) = tab.conn.and_then(|c| self.sessions.get(&c))
+                    {
+                        schema.clear();
+                    }
                     match &mut tab.result {
                         // "Carica altre": accoda alle righe già mostrate.
                         Some(existing) => {
@@ -150,6 +773,366 @@ impl SqlClientApp {
             }
         }
     }
+
+    fn apply_nav_actions(&mut self, ctx: &egui::Context, actions: Vec<NavAction>) {
+        for a in actions {
+            match a {
+                NavAction::Select(id) => self.nav.selected_conn = Some(id),
+                NavAction::Connect(id) => {
+                    if !self.sessions.contains_key(&id) && !self.session_errors.contains_key(&id) {
+                        self.connect(id);
+                    } else if self.session_errors.contains_key(&id) {
+                        self.session_errors.remove(&id);
+                        self.connect(id);
+                    }
+                    ctx.request_repaint();
+                }
+                NavAction::Refresh(id) => {
+                    self.session_errors.remove(&id);
+                    if let Some(s) = self.sessions.get(&id) {
+                        s.clear();
+                    }
+                }
+                NavAction::NewConnection => self.dialog.open_new(),
+                NavAction::EditConnection(id) => {
+                    if let Some(c) = self.store.get(id) {
+                        self.dialog.open_edit(c);
+                    }
+                }
+                NavAction::NewEditor(id, sql) => self.new_tab(Some(id), sql),
+                NavAction::OpenObject {
+                    conn,
+                    object_type,
+                    name,
+                } => self.open_object(conn, object_type, &name),
+            }
+        }
+    }
+
+    fn apply_dialog_events(&mut self, events: Vec<DialogEvent>) {
+        for e in events {
+            match e {
+                DialogEvent::Saved(id) => {
+                    // Parametri cambiati: la vecchia sessione non vale più.
+                    self.drop_session(id);
+                    self.nav.selected_conn.get_or_insert(id);
+                    for t in self.tabs.iter_mut().filter(|t| t.conn.is_none()) {
+                        t.conn = Some(id);
+                    }
+                }
+                DialogEvent::Deleted(id) => {
+                    self.drop_session(id);
+                    if self.nav.selected_conn == Some(id) {
+                        self.nav.selected_conn = None;
+                    }
+                    for t in self.tabs.iter_mut().filter(|t| t.conn == Some(id)) {
+                        t.conn = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Registra la famiglia "table" usata dalle celle; se il font di sistema
+/// manca ripiega sulla font proporzionale di default.
+fn install_table_font(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let mut chain = fonts.families[&egui::FontFamily::Proportional].clone();
+    let paths = [
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "C:\\Windows\\Fonts\\arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ];
+    if let Some(bytes) = paths.iter().find_map(|p| std::fs::read(p).ok()) {
+        fonts.font_data.insert("table".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+        chain.insert(0, "table".into());
+    }
+    fonts.families.insert(egui::FontFamily::Name("table".into()), chain);
+    ctx.set_fonts(fonts);
+}
+
+/// Fissa il tema scelto, ignorando quello del sistema: con `set_visuals`
+/// da solo vale per il tema attivo, che all'avvio può essere diverso.
+fn apply_theme(ctx: &egui::Context, dark: bool) {
+    ctx.set_theme(if dark {
+        egui::ThemePreference::Dark
+    } else {
+        egui::ThemePreference::Light
+    });
+    ctx.set_visuals_of(egui::Theme::Light, dbeaver_visuals(dark));
+    ctx.set_visuals_of(egui::Theme::Dark, dbeaver_visuals(dark));
+}
+
+/// I tab di query si chiamano come la loro connessione; con più tab sulla
+/// stessa connessione si aggiunge un numero progressivo.
+fn query_tab_labels(tabs: &[QueryTab], store: &Store) -> Vec<String> {
+    let mut seen: HashMap<Option<u64>, usize> = HashMap::new();
+    let total: HashMap<Option<u64>, usize> = tabs
+        .iter()
+        .filter(|t| matches!(t.kind, TabKind::Query))
+        .fold(HashMap::new(), |mut m, t| {
+            *m.entry(t.conn).or_default() += 1;
+            m
+        });
+    tabs.iter()
+        .map(|t| {
+            if !matches!(t.kind, TabKind::Query) {
+                return tab_label(t);
+            }
+            let name = t
+                .conn
+                .and_then(|c| store.get(c))
+                .map_or("Senza connessione", |c| c.name.as_str());
+            let n = seen.entry(t.conn).or_default();
+            *n += 1;
+            if total[&t.conn] > 1 {
+                format!("{name} ({n})")
+            } else {
+                name.to_string()
+            }
+        })
+        .collect()
+}
+
+fn tab_label(tab: &QueryTab) -> String {
+    match &tab.kind {
+        TabKind::Query => tab.title.clone(),
+        TabKind::Object(o) => {
+            let icon = crate::navigator::CATEGORIES
+                .iter()
+                .find(|(t, _, _)| *t == o.object_type)
+                .map_or("", |(_, _, i)| *i);
+            format!("{icon} {}", o.name)
+        }
+    }
+}
+
+fn status_label(ui: &mut egui::Ui, tab: &QueryTab, has_more: bool) {
+    match &tab.status {
+        QueryStatus::Idle => {
+            ui.label("Pronto");
+        }
+        QueryStatus::Running => {
+            ui.spinner();
+            ui.label("Esecuzione in corso...");
+        }
+        QueryStatus::Success { elapsed_ms } => {
+            let shown = tab.result.as_ref().map_or(0, |r| r.rows.len());
+            let plus = if has_more { "+" } else { "" };
+            let detail = match tab.result.as_ref().and_then(|r| r.message.as_ref()) {
+                Some(m) => m.clone(),
+                None => format!("{shown}{plus} righe"),
+            };
+            ui.colored_label(palette(ui).ok, format!("OK · {elapsed_ms} ms · {detail}"));
+        }
+        QueryStatus::Error(e) => {
+            ui.colored_label(palette(ui).error, e.as_str());
+        }
+    }
+}
+
+/// Parti del testo da sottolineare in base all'errore dell'ultima esecuzione:
+/// ORA-00904 nomina l'identificatore; ORA-00942 no, quindi si prendono le
+/// tabelle non qualificate dello script che non risultano nello schema.
+fn error_spans(ctx: &egui::Context, tab: &QueryTab, schema: Option<&Schema>) -> Vec<(usize, usize)> {
+    let QueryStatus::Error(e) = &tab.status else {
+        return Vec::new();
+    };
+    if e.contains("ORA-00904")
+        && let Some(name) = e.split('"').nth(1)
+    {
+        return completion::word_spans(&tab.sql, name);
+    }
+    if e.contains("ORA-00942")
+        && let Some(known) = schema.and_then(|s| s.tables(ctx))
+    {
+        return completion::table_refs(&tab.sql)
+            .into_iter()
+            .filter(|r| r.schema.is_none() && !known.iter().any(|n| n.eq_ignore_ascii_case(&r.name)))
+            .map(|r| r.span)
+            .collect();
+    }
+    Vec::new()
+}
+
+fn underline_spans(ui: &egui::Ui, output: &egui::text_edit::TextEditOutput, spans: &[(usize, usize)]) {
+    let painter = ui.painter().with_clip_rect(output.response.rect.intersect(ui.clip_rect()));
+    let stroke = egui::Stroke::new(1.5, palette(ui).error);
+    for &(from, to) in spans {
+        let a = output.galley.pos_from_cursor(egui::text::CCursor::new(from));
+        let b = output.galley.pos_from_cursor(egui::text::CCursor::new(to));
+        if (a.bottom() - b.bottom()).abs() > 1.0 {
+            continue;
+        }
+        let y = output.galley_pos.y + a.bottom();
+        let (x0, x1) = (output.galley_pos.x + a.left(), output.galley_pos.x + b.left());
+        painter.line_segment([egui::pos2(x0, y), egui::pos2(x1, y)], stroke);
+    }
+}
+
+/// Griglia/record con i bottoni di vista. Imposta `action` per caricare altre righe.
+fn show_results(ui: &mut egui::Ui, tab: &mut QueryTab, action: &mut Option<Action>) {
+    let has_more = tab.result.as_ref().is_some_and(|r| r.has_more);
+    let Some(result) = tab.result.as_ref().filter(|r| r.message.is_none()) else {
+        return;
+    };
+    let loaded_ok = matches!(tab.status, QueryStatus::Success { .. });
+    let total = result.rows.len();
+    let mut want_more = false;
+    let mut open_cell: Option<(usize, usize)> = None;
+
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut tab.view, ResultView::Grid, crate::view::icon_text(ui, "■", "Grid"));
+        ui.selectable_value(&mut tab.view, ResultView::Record, "☰ Record");
+        ui.separator();
+        if let Some(job) = &tab.export {
+            ui.spinner();
+            ui.label(format!(
+                "Esportazione: {} righe",
+                job.progress.load(Ordering::Relaxed)
+            ));
+            if ui.button("✖ Annulla").clicked() {
+                *action = Some(Action::CancelExport);
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        } else {
+            ui.menu_button("⬇ Esporta", |ui| {
+                if ui.button("CSV…").on_hover_text("Tutte le righe della query, non solo quelle caricate").clicked() {
+                    *action = Some(Action::Export(crate::export::ExportFormat::Csv));
+                    ui.close();
+                }
+                if ui.button("Excel (xlsx)…").on_hover_text("Tutte le righe della query (max 1.048.576)").clicked() {
+                    *action = Some(Action::Export(crate::export::ExportFormat::Xlsx));
+                    ui.close();
+                }
+            });
+            match &tab.export_msg {
+                Some(Ok(m)) => {
+                    ui.colored_label(palette(ui).ok, m.as_str());
+                }
+                Some(Err(e)) => {
+                    ui.colored_label(palette(ui).error, e.as_str());
+                }
+                None => {}
+            }
+        }
+        if tab.view == ResultView::Record && total > 0 {
+            ui.separator();
+            let cur = tab.selected_row.unwrap_or(0).min(total - 1);
+            let mut next = cur;
+            if ui.add_enabled(cur > 0, egui::Button::new("◀")).clicked() {
+                next = cur - 1;
+            }
+            let can_next = cur + 1 < total || (has_more && loaded_ok);
+            if ui.add_enabled(can_next, egui::Button::new("▶")).clicked() {
+                if cur + 1 < total {
+                    next = cur + 1;
+                } else {
+                    want_more = true;
+                }
+            }
+            let plus = if has_more { "+" } else { "" };
+            ui.label(format!("Riga {} di {total}{plus}", cur + 1));
+            tab.selected_row = Some(next);
+        }
+    });
+
+    let editable = result.source_table.is_some();
+    if editable {
+        ui.horizontal(|ui| {
+            let busy = matches!(tab.status, QueryStatus::Running);
+            let n_rows = result.rows.len();
+            if ui
+                .add_enabled(!busy, egui::Button::new("Nuova riga"))
+                .on_hover_text("Aggiunge una riga vuota da compilare")
+                .clicked()
+            {
+                tab.edits.inserted.push(vec![String::new(); result.columns.len()]);
+                tab.selected_row = Some(n_rows + tab.edits.inserted.len() - 1);
+                tab.view = ResultView::Grid;
+            }
+            let can_delete = !busy && tab.selected_row.is_some();
+            if ui
+                .add_enabled(can_delete, egui::Button::new("🗑 Elimina riga"))
+                .on_hover_text("Segna la riga selezionata per l'eliminazione (annullabile prima del salvataggio)")
+                .clicked()
+                && let Some(sel) = tab.selected_row
+            {
+                if sel < n_rows {
+                    if !tab.edits.deleted.remove(&sel) {
+                        tab.edits.deleted.insert(sel);
+                    }
+                } else if sel - n_rows < tab.edits.inserted.len() {
+                    tab.edits.inserted.remove(sel - n_rows);
+                    tab.selected_row = None;
+                }
+            }
+            let n = tab.edits.count();
+            if !busy && n > 0 && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
+                *action = Some(Action::SaveEdits);
+            }
+            if ui
+                .add_enabled(!busy && n > 0, egui::Button::new(format!("💾 Salva ({n})")))
+                .clicked()
+            {
+                *action = Some(Action::SaveEdits);
+            }
+            if ui
+                .add_enabled(n > 0, egui::Button::new("✖ Annulla modifiche"))
+                .clicked()
+            {
+                tab.edits = Edits::default();
+                tab.editing = None;
+            }
+            ui.weak("Frecce/Tab per muoversi · Invio, F2 o scrivi per modificare · Maiusc+Invio apre il valore · Canc elimina riga · Cmd/Ctrl+S salva");
+        });
+    }
+
+    match tab.view {
+        ResultView::Grid => {
+            let (near_end, clicked, dbl) =
+                render_results_table(
+                ui,
+                result,
+                tab.selected_row,
+                &mut open_cell,
+                editable.then_some(crate::edit::GridEdit {
+                    edits: &mut tab.edits,
+                    editing: &mut tab.editing,
+                    sel: &mut tab.sel_cell,
+                }),
+            );
+            if clicked.is_some() {
+                tab.selected_row = clicked;
+            }
+            if dbl {
+                tab.view = ResultView::Record;
+            }
+            // Scroll arrivato in fondo: carica la pagina successiva.
+            want_more |= near_end;
+        }
+        ResultView::Record if total > 0 => {
+            let cur = tab.selected_row.unwrap_or(0).min(total - 1);
+            render_record(ui, result, cur, &mut open_cell);
+        }
+        ResultView::Record => {}
+    }
+    // Solo dopo un successo, per non ritentare in loop su errore.
+    if want_more && has_more && loaded_ok {
+        *action = Some(Action::LoadMore);
+    }
+
+    if let Some((r, c)) = open_cell {
+        tab.viewer = make_viewer(
+            result,
+            editable.then_some(&tab.edits),
+            None,
+            format!("{} · riga {}", result.columns[c], r + 1),
+            r,
+            c,
+        );
+    }
 }
 
 impl eframe::App for SqlClientApp {
@@ -157,31 +1140,127 @@ impl eframe::App for SqlClientApp {
         self.poll_pending();
         let ctx = ui.ctx().clone();
 
+        // Il tab attivo ha bisogno della sua sessione (completamento, metadati).
+        if let Some(c) = self.tabs[self.active_tab].conn
+            && !self.sessions.contains_key(&c)
+            && !self.session_errors.contains_key(&c)
+        {
+            self.connect(c);
+        }
+
         // Le azioni si raccolgono nei closure e si applicano dopo: dentro i
         // closure `self.tabs` è già preso in prestito dalla UI.
         let mut select: Option<usize> = None;
         let mut close: Option<usize> = None;
         let mut add_tab = false;
+        let mut toggle_theme = false;
+        let mut nav_actions: Vec<NavAction> = Vec::new();
 
+        let labels = query_tab_labels(&self.tabs, &self.store);
         egui::Panel::top("tabs").show(ui, |ui| {
             ui.horizontal(|ui| {
-                for (i, tab) in self.tabs.iter().enumerate() {
-                    if ui
-                        .selectable_label(i == self.active_tab, tab.title.as_str())
-                        .clicked()
-                    {
-                        select = Some(i);
+                let active = self.active_tab;
+                let last_id = egui::Id::new("last_active_tab");
+                let focus_id = egui::Id::new("focus_tab");
+                let focus_tab = ui.data_mut(|d| d.remove_temp::<usize>(focus_id));
+                let changed = ui.data(|d| d.get_temp::<usize>(last_id)) != Some(active);
+                ui.data_mut(|d| d.insert_temp(last_id, active));
+                // Prima i controlli a destra, poi i tab nello spazio rimasto
+                // (con scroll orizzontale) così non finiscono sotto i bottoni.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if self.dark { "☀ Chiaro" } else { "🌙 Scuro" };
+                    if ui.button(label).clicked() {
+                        toggle_theme = true;
                     }
-                    if self.tabs.len() > 1 && ui.small_button("×").clicked() {
-                        close = Some(i);
+                    if ui.button("Connessioni…").clicked() {
+                        nav_actions.push(NavAction::NewConnection);
                     }
-                }
-                if ui.button("+").clicked() {
-                    add_tab = true;
-                }
+                    ui.menu_button("⏷", |ui| {
+                        for (i, label) in labels.iter().enumerate() {
+                            if ui.selectable_label(i == active, label).clicked() {
+                                select = Some(i);
+                                ui.close();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Elenco dei tab");
+                    if ui.button("+").clicked() {
+                        add_tab = true;
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        egui::ScrollArea::horizontal()
+                            .id_salt("tab_strip")
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    for (i, label) in labels.iter().enumerate() {
+                                      // tab e × formano un'unica coppia, senza spazio in mezzo
+                                      ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        let r = ui.selectable_label(i == active, label);
+                                        if r.clicked() {
+                                            select = Some(i);
+                                            r.request_focus();
+                                        }
+                                        if focus_tab == Some(i) {
+                                            r.request_focus();
+                                        }
+                                        if r.has_focus() {
+                                            // Con il focus sul tab le frecce cambiano tab
+                                            let (prev, next) = ui.input_mut(|inp| {
+                                                let prev = inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
+                                                let next = inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
+                                                (prev, next)
+                                            });
+                                            let target = if prev && i > 0 {
+                                                Some(i - 1)
+                                            } else if next && i + 1 < labels.len() {
+                                                Some(i + 1)
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(t) = target {
+                                                select = Some(t);
+                                                ui.data_mut(|d| d.insert_temp(focus_id, t));
+                                                ui.ctx().request_repaint();
+                                            }
+                                        }
+                                        if i == active && changed {
+                                            r.scroll_to_me(None);
+                                        }
+                                        let sense = egui::Sense::CLICK;
+                                        if ui.add(egui::Button::new("×").small().sense(sense)).clicked() {
+                                            close = Some(i);
+                                        }
+                                      });
+                                    }
+                                });
+                            });
+                    });
+                });
             });
         });
 
+        egui::Panel::left("navigator")
+            .resizable(true)
+            .default_size(320.0)
+            .min_size(160.0)
+            .show(ui, |ui| {
+                navigator::show(
+                    ui,
+                    &self.store,
+                    &self.sessions,
+                    &self.session_errors,
+                    &mut self.nav,
+                    &mut nav_actions,
+                );
+            });
+
+        if toggle_theme {
+            self.dark = !self.dark;
+            apply_theme(&ctx, self.dark);
+        }
         if let Some(i) = select {
             self.active_tab = i;
         }
@@ -189,119 +1268,620 @@ impl eframe::App for SqlClientApp {
             self.close_tab(i);
         }
         if add_tab {
-            self.new_tab();
+            self.new_tab(None, None);
         }
 
-        let tab_idx = self.active_tab;
+        let tab_idx = self.active_tab.min(self.tabs.len() - 1);
         let mut action: Option<Action> = None;
+        let mut want_aux: Option<Section> = None;
 
         egui::CentralPanel::default().show(ui, |ui| {
             let tab = &mut self.tabs[tab_idx];
             let running = matches!(tab.status, QueryStatus::Running);
             let has_more = tab.result.as_ref().is_some_and(|r| r.has_more);
 
-            // Ctrl/Cmd+Invio esegue, come negli altri client SQL. Va
-            // consumato PRIMA dell'editor, altrimenti inserisce un a-capo.
-            let shortcut = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
-            if shortcut && !running {
-                action = Some(Action::Run);
+            match tab.kind {
+                TabKind::Query => {
+                    // Cmd/Ctrl+Invio esegue lo statement sotto il cursore (o la
+                    // selezione). Va consumato PRIMA dell'editor, altrimenti
+                    // inserisce un a-capo.
+                    let shortcut = ui
+                        .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+                    let mut run = shortcut && !running;
+                    let (open_find, find_next, find_prev, fmt_key) = ui.input_mut(|i| {
+                        use egui::{Key, Modifiers};
+                        let fmt = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::F);
+                        (
+                            !fmt && i.consume_key(Modifiers::COMMAND, Key::F),
+                            i.consume_key(Modifiers::COMMAND, Key::G) || i.consume_key(Modifiers::NONE, Key::F3),
+                            i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::G)
+                                || i.consume_key(Modifiers::SHIFT, Key::F3),
+                            fmt,
+                        )
+                    });
+                    let mut do_find: Option<bool> = None;
+                    let mut do_format = fmt_key;
+                    if open_find {
+                        tab.find.open = true;
+                        tab.find.focus = true;
+                        if let Some((a, b)) = tab.selection {
+                            let sel: String = tab.sql.chars().skip(a).take(b - a).collect();
+                            if !sel.contains('\n') {
+                                tab.find.text = sel;
+                            }
+                        }
+                    }
+                    if find_next {
+                        do_find = Some(false);
+                    }
+                    if find_prev {
+                        do_find = Some(true);
+                    }
+
+                    ui.horizontal_wrapped(|ui| {
+                        if running {
+                            if ui
+                                .add(stop_button())
+                                .on_hover_text("Annulla l'istruzione in corso: il database la annulla per intero (rollback)")
+                                .clicked()
+                            {
+                                action = Some(Action::Cancel);
+                            }
+                        } else if ui
+                            .button("▶ Esegui")
+                            .on_hover_text(
+                                "Esegue lo statement sotto il cursore o la selezione (Cmd/Ctrl+Invio)",
+                            )
+                            .clicked()
+                        {
+                            run = true;
+                        }
+                        ui.separator();
+                        if ui
+                            .button("Formatta")
+                            .on_hover_text("Formatta l'SQL (selezione o tutto il testo) (Cmd/Ctrl+Maiusc+F)")
+                            .clicked()
+                        {
+                            do_format = true;
+                        }
+                        if ui.button("Cerca").on_hover_text("Cerca nel testo (Cmd/Ctrl+F)").clicked() {
+                            tab.find.open = true;
+                            tab.find.focus = true;
+                        }
+                        ui.separator();
+                        let dirty = tab.dirty.load(Ordering::Relaxed);
+                        let mut manual = tab.manual_tx;
+                        if ui
+                            .add_enabled(
+                                !running && !dirty,
+                                egui::Checkbox::new(&mut manual, "Transazione manuale"),
+                            )
+                            .on_hover_text("Disattiva l'auto-commit: conferma o annulla con Commit/Rollback")
+                            .changed()
+                        {
+                            action = Some(Action::SetManualTx(manual));
+                        }
+                        if tab.manual_tx {
+                            if ui
+                                .add_enabled(!running && dirty, egui::Button::new("✔ Commit"))
+                                .clicked()
+                            {
+                                action = Some(Action::Commit);
+                            }
+                            if ui
+                                .add_enabled(!running && dirty, egui::Button::new("↩ Rollback"))
+                                .on_hover_text("Annulla le modifiche non confermate")
+                                .clicked()
+                            {
+                                action = Some(Action::Rollback);
+                            }
+                            if dirty {
+                                ui.colored_label(egui::Color32::from_rgb(220, 150, 40), "⏺ modifiche non confermate");
+                            }
+                        }
+                        status_label(ui, tab, has_more);
+                    });
+
+                    ui.separator();
+
+                    if tab.find.open {
+                        ui.horizontal(|ui| {
+                            ui.label("Cerca:");
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut tab.find.text).desired_width(220.0),
+                            );
+                            if std::mem::take(&mut tab.find.focus) {
+                                r.request_focus();
+                            }
+                            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                tab.find.open = false;
+                            }
+                            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                let back = ui.input(|i| i.modifiers.shift);
+                                do_find = Some(back);
+                            }
+                            if ui.button("⏶").on_hover_text("Precedente (Cmd/Ctrl+Maiusc+G)").clicked() {
+                                do_find = Some(true);
+                            }
+                            if ui.button("⏷").on_hover_text("Successivo (Invio, Cmd/Ctrl+G, F3)").clicked() {
+                                do_find = Some(false);
+                            }
+                            ui.checkbox(&mut tab.find.match_case, "Aa")
+                                .on_hover_text("Distingui maiuscole/minuscole");
+                            if tab.find.not_found && !tab.find.text.is_empty() {
+                                ui.colored_label(palette(ui).error, "Nessun risultato");
+                            }
+                            if ui.button("✖").clicked() {
+                                tab.find.open = false;
+                            }
+                        });
+                    }
+                    if let Some(back) = do_find {
+                        let from = match (tab.selection, back) {
+                            (Some((a, _)), true) => a,
+                            (Some((_, b)), false) => b,
+                            (None, _) => tab.cursor,
+                        };
+                        let hit = editor_tools::find(&tab.sql, &tab.find.text, from, back, tab.find.match_case);
+                        tab.find.not_found = hit.is_none() && !tab.find.text.is_empty();
+                        tab.find.jump = hit;
+                    }
+                    if do_format {
+                        let (a, b) = tab.selection.unwrap_or((0, tab.sql.chars().count()));
+                        let (b0, b1) = (byte_of(&tab.sql, a), byte_of(&tab.sql, b));
+                        let formatted = editor_tools::format_sql(&tab.sql[b0..b1]);
+                        tab.sql.replace_range(b0..b1, formatted.trim());
+                    }
+
+                    // Senza risultati l'editor occupa tutto lo spazio; dopo la
+                    // prima esecuzione compare il pannello ridimensionabile con
+                    // la tabella sotto, che prende ciò che resta.
+                    let has_output =
+                        tab.result.is_some() || !matches!(tab.status, QueryStatus::Idle);
+                    let panel_id = egui::Id::new(("editor_panel", tab.id));
+                    let mut editor_ui = |ui: &mut egui::Ui| {
+                            let row_h = ui
+                            .fonts_mut(|f| f.row_height(&egui::FontId::monospace(FONT_SIZE)));
+                        let rows = ((ui.available_height() / row_h).floor() as usize).max(2);
+                        let popup_open =
+                            self.completion.as_ref().is_some_and(|p| p.tab_id == tab.id);
+                        let keys = completion_ui::read_keys(ui, popup_open);
+                        let (output, _) = CodeEditor::default()
+                            .id_source(format!("editor_{}", tab.id))
+                            .with_rows(rows)
+                            .with_fontsize(FONT_SIZE)
+                            .with_theme(if self.dark { DBEAVER_DARK } else { DBEAVER_THEME })
+                            .with_numlines(true)
+                            .vscroll(true)
+                            .show(ui, &mut tab.sql, &self.syntax);
+                        let schema = tab.conn.and_then(|c| self.sessions.get(&c));
+                        underline_spans(ui, &output, &error_spans(ui.ctx(), tab, schema));
+                        if let Some((a, b)) = tab.find.jump.take() {
+                            let id = output.response.id;
+                            if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
+                                st.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(
+                                    egui::text::CCursor::new(a),
+                                    egui::text::CCursor::new(b),
+                                )));
+                                st.store(ui.ctx(), id);
+                            }
+                            ui.ctx().memory_mut(|m| m.request_focus(id));
+                            tab.cursor = b;
+                            tab.selection = Some((a, b));
+                            ui.ctx().request_repaint();
+                        } else if let Some(range) = output.cursor_range {
+                            let a: usize = range.primary.index.into();
+                            let b: usize = range.secondary.index.into();
+                            tab.cursor = a;
+                            tab.selection = (a != b).then(|| (a.min(b), a.max(b)));
+                        }
+                        if let Some(schema) = tab.conn.and_then(|c| self.sessions.get(&c)) {
+                            completion_ui::update(
+                                ui,
+                                &mut self.completion,
+                                keys,
+                                tab,
+                                &output,
+                                schema,
+                                &self.syntax.keywords,
+                            );
+                        }
+                    };
+                    if has_output {
+                        egui::Panel::top(panel_id)
+                            .resizable(true)
+                            .default_size(220.0)
+                            .min_size(60.0)
+                            .show(ui, editor_ui);
+                    } else {
+                        editor_ui(ui);
+                    }
+
+                    if run {
+                        let sql = match tab.selection {
+                            Some((a, b)) => {
+                                let sel: String = tab.sql.chars().skip(a).take(b - a).collect();
+                                sql_split::clean_selection(&sel)
+                            }
+                            None => sql_split::statement_at(&tab.sql, tab.cursor),
+                        };
+                        if !sql.is_empty() {
+                            action = Some(Action::Run(sql));
+                        }
+                    }
+                    if has_output {
+                        show_results(ui, tab, &mut action);
+                    }
+                }
+                TabKind::Object(_) => {
+                    let TabKind::Object(info) = &tab.kind else {
+                        unreachable!()
+                    };
+                    let info = info.clone();
+                    let table_like = object_sql::has_data(&info.object_type);
+                    let mut reload = false;
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(&info.name);
+                        ui.weak(info.object_type.to_lowercase());
+                        ui.separator();
+                        if table_like {
+                            for &sec in object_sql::sections(&info.object_type) {
+                                ui.selectable_value(&mut tab.section, sec, sec.label());
+                            }
+                        } else {
+                            ui.label("Sorgente");
+                        }
+                        if running {
+                            if ui.add(stop_button()).clicked() {
+                                action = Some(Action::Cancel);
+                            }
+                        } else if ui.button("⟳ Ricarica").clicked() {
+                            reload = true;
+                        }
+                        if tab.section == Section::Data {
+                            status_label(ui, tab, has_more);
+                        }
+                    });
+                    ui.separator();
+
+                    if reload {
+                        tab.aux.clear();
+                        tab.ddl = None;
+                        tab.aux_pending = None;
+                        if table_like && !running {
+                            action = Some(Action::Run(object_sql::data_sql(&info.name)));
+                        }
+                    }
+                    if tab.auto_run {
+                        tab.auto_run = false;
+                        action = Some(Action::Run(object_sql::data_sql(&info.name)));
+                    }
+
+                    let is_table = info.object_type == "TABLE";
+                    if tab.section != Section::Data {
+                        match &tab.schema_msg {
+                            Some(Ok(m)) => {
+                                ui.colored_label(palette(ui).ok, m.as_str());
+                            }
+                            Some(Err(e)) => {
+                                ui.colored_label(palette(ui).error, e.as_str());
+                            }
+                            None => {}
+                        }
+                    }
+                    if tab.schema_pending.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Modifica della struttura in corso...");
+                        });
+                    }
+
+                    match tab.section {
+                        Section::Data => show_results(ui, tab, &mut action),
+                        section @ (Section::Columns
+                        | Section::Constraints
+                        | Section::ForeignKeys
+                        | Section::References
+                        | Section::Triggers
+                        | Section::Indexes) => {
+                            match tab.aux.get(&section) {
+                                None => {
+                                    want_aux = Some(section);
+                                    ui.spinner();
+                                }
+                                Some(Err(e)) => {
+                                    ui.colored_label(palette(ui).error, e.as_str());
+                                }
+                                Some(Ok(r))
+                                    if is_table && schema_edit::is_editable(section) =>
+                                {
+                                    let state = tab.schema.entry(section).or_default();
+                                    let mut open_cell = None;
+                                    schema_section_ui(
+                                        ui,
+                                        r,
+                                        state,
+                                        section,
+                                        &info.name,
+                                        tab.schema_pending.is_some(),
+                                        &mut action,
+                                        &mut open_cell,
+                                    );
+                                    if let Some((row, c)) = open_cell {
+                                        tab.viewer = make_viewer(
+                                            r,
+                                            tab.schema.get(&section).map(|s| &s.edits),
+                                            Some(section),
+                                            r.columns[c].clone(),
+                                            row,
+                                            c,
+                                        );
+                                    }
+                                }
+                                Some(Ok(r)) if r.rows.is_empty() => {
+                                    ui.weak("Nessun elemento");
+                                }
+                                Some(Ok(r)) => {
+                                    let mut open_cell = None;
+                                    render_results_table(ui, r, None, &mut open_cell, None);
+                                    if let Some((row, c)) = open_cell {
+                                        tab.viewer =
+                                            make_viewer(r, None, None, r.columns[c].clone(), row, c);
+                                    }
+                                }
+                            }
+                        }
+                        Section::Ddl => match &tab.ddl {
+                            None => {
+                                want_aux = Some(Section::Ddl);
+                                ui.spinner();
+                            }
+                            Some(Err(e)) => {
+                                ui.colored_label(palette(ui).error, e.as_str());
+                            }
+                            Some(Ok(text)) => {
+                                ui.horizontal(|ui| {
+                                    if ui.button("Copia").clicked() {
+                                        ui.ctx().copy_text(text.clone());
+                                    }
+                                    ui.weak(format!("{} righe", text.lines().count()));
+                                });
+                                let row_h = ui.fonts_mut(|f| {
+                                    f.row_height(&egui::FontId::monospace(FONT_SIZE))
+                                });
+                                let rows = ((ui.available_height() / row_h).floor() as usize).max(4);
+                                // &str come buffer: sola lettura.
+                                let mut ro: &str = text;
+                                CodeEditor::default()
+                                    .id_source(format!("ddl_{}", tab.id))
+                                    .with_rows(rows)
+                                    .with_fontsize(FONT_SIZE)
+                                    .with_theme(if self.dark { DBEAVER_DARK } else { DBEAVER_THEME })
+                                    .with_numlines(true)
+                                    .vscroll(true)
+                                    .show(ui, &mut ro, &self.syntax);
+                            }
+                        },
+                    }
+                }
             }
-
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!running, egui::Button::new("▶ Esegui"))
-                    .clicked()
-                {
-                    action = Some(Action::Run);
-                }
-                if ui
-                    .add_enabled(
-                        !running && has_more,
-                        egui::Button::new(format!("Carica altre {PAGE_SIZE}")),
-                    )
-                    .clicked()
-                {
-                    action = Some(Action::LoadMore);
-                }
-
-                match &tab.status {
-                    QueryStatus::Idle => {
-                        ui.label("Pronto");
-                    }
-                    QueryStatus::Running => {
-                        ui.spinner();
-                        ui.label("Esecuzione in corso...");
-                    }
-                    QueryStatus::Success { elapsed_ms } => {
-                        let shown = tab.result.as_ref().map_or(0, |r| r.rows.len());
-                        let plus = if has_more { "+" } else { "" };
-                        ui.colored_label(
-                            egui::Color32::GREEN,
-                            format!("OK · {elapsed_ms} ms · {shown}{plus} righe"),
-                        );
-                    }
-                    QueryStatus::Error(e) => {
-                        ui.colored_label(egui::Color32::RED, e.as_str());
-                    }
-                }
-            });
-
-            ui.separator();
-
-            CodeEditor::default()
-                .id_source(format!("editor_{}", tab.id))
-                .with_rows(12)
-                .with_fontsize(14.0)
-                .with_theme(ColorTheme::GRUVBOX)
-                .with_numlines(true)
-                .show(ui, &mut tab.sql, &self.syntax);
-
-            ui.separator();
-
-            if let Some(result) = &tab.result {
-                render_results_table(ui, result);
-            }
+            show_value_viewer(ui, tab);
         });
 
+        if let Some(section) = want_aux
+            && self.tabs[tab_idx].aux_pending.is_none()
+        {
+            self.start_aux(&ctx, tab_idx, section);
+        }
+        if self.tabs[tab_idx].rerun
+            && !matches!(self.tabs[tab_idx].status, QueryStatus::Running)
+        {
+            self.tabs[tab_idx].rerun = false;
+            let sql = self.tabs[tab_idx].executed_sql.clone();
+            action = Some(Action::Run(sql));
+        }
         match action {
-            Some(Action::Run) => self.start_query(&ctx, tab_idx, false),
-            Some(Action::LoadMore) => self.start_query(&ctx, tab_idx, true),
+            Some(Action::Run(sql)) => self.start_query(&ctx, tab_idx, Some(sql)),
+            Some(Action::LoadMore) => self.start_query(&ctx, tab_idx, None),
+            Some(Action::Commit) => self.start_tx_end(&ctx, tab_idx, true),
+            Some(Action::Rollback) => self.start_tx_end(&ctx, tab_idx, false),
+            Some(Action::Cancel) => self.cancel_query(tab_idx),
+            Some(Action::Export(fmt)) => self.start_export(&ctx, tab_idx, fmt),
+            Some(Action::CancelExport) => {
+                if let Some(job) = &self.tabs[tab_idx].export {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            Some(Action::SaveSchema(section)) => self.start_schema_save(&ctx, tab_idx, section),
+            Some(Action::SaveEdits) => self.start_save(&ctx, tab_idx),
+            Some(Action::SetManualTx(on)) => self.set_manual_tx(tab_idx, on),
             None => {}
         }
+
+        let events = self.dialog.show(&ctx, &mut self.store);
+        self.apply_dialog_events(events);
+        self.apply_nav_actions(&ctx, nav_actions);
+        self.save_workspace(&ctx);
     }
 }
 
-/// Griglia con scroll virtuale: vengono disegnate solo le righe visibili.
-fn render_results_table(ui: &mut egui::Ui, result: &QueryResult) {
-    use egui_extras::{Column, TableBuilder};
-
-    egui::ScrollArea::horizontal().show(ui, |ui| {
-        let mut builder = TableBuilder::new(ui)
-            .striped(true)
-            .resizable(true)
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
-
-        for _ in &result.columns {
-            builder = builder.column(Column::initial(120.0).at_least(60.0).clip(true));
+/// DDL dell'oggetto più quello dipendente. Il DDL principale deve riuscire;
+/// i dipendenti falliscono (ORA-31608) quando non ce ne sono, e allora si saltano.
+fn full_ddl_result(
+    conn: &mut dyn crate::db::DbConnection,
+    main_sql: &str,
+    object_type: &str,
+    name: &str,
+) -> Result<crate::db::QueryResult, String> {
+    let _ = conn.execute_query(object_sql::DDL_SETUP_SQL, 0, 1);
+    let main = conn.execute_query(main_sql, 0, 1).map_err(|e| e.to_string())?;
+    let mut parts = vec![object_sql::ddl_text(&main)];
+    for kind in object_sql::dependent_kinds(object_type) {
+        let sql = object_sql::dependent_ddl_sql(kind, name);
+        if let Ok(r) = conn.execute_query(&sql, 0, 1) {
+            let text = object_sql::ddl_text(&r);
+            if !text.is_empty() {
+                parts.push(text);
+            }
         }
+    }
+    Ok(crate::db::QueryResult {
+        columns: vec!["ddl".into()],
+        rows: vec![vec![crate::db::CellValue::Text(parts.join("\n\n"))]],
+        has_more: false,
+        message: None,
+        ..Default::default()
+    })
+}
 
-        builder
-            .header(22.0, |mut header| {
-                for col in &result.columns {
-                    header.col(|ui| {
-                        ui.strong(col.as_str());
-                    });
-                }
-            })
-            .body(|body| {
-                body.rows(20.0, result.rows.len(), |mut row| {
-                    let idx = row.index();
-                    for cell in &result.rows[idx] {
-                        row.col(|ui| {
-                            ui.label(cell.to_string());
-                        });
-                    }
-                });
-            });
+/// Esegue `f` sulla connessione dedicata del tab, aprendola (in modalità
+/// manuale) al primo uso.
+fn stop_button() -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new("⏹ Interrompi").color(egui::Color32::WHITE).strong())
+        .fill(egui::Color32::from_rgb(200, 40, 40))
+}
+
+fn with_tx_conn<T>(
+    slot: &TxConn,
+    pool: &Arc<ConnectionPool>,
+    f: impl FnOnce(&mut dyn DbConnection) -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    let mut guard = slot.lock().unwrap();
+    if guard.is_none() {
+        let mut conn = pool.acquire(POOL_ACQUIRE_TIMEOUT)?;
+        conn.set_autocommit(false);
+        *guard = Some(conn);
+    }
+    f(&mut **guard.as_mut().unwrap())
+}
+
+fn release_tx_conn(slot: &TxConn) {
+    let slot = Arc::clone(slot);
+    std::thread::spawn(move || {
+        if let Some(mut conn) = slot.lock().unwrap().take() {
+            conn.set_autocommit(true);
+        }
     });
+}
+
+/// Sezione di struttura modificabile: stessa griglia dei dati, più la
+/// barra con aggiungi/elimina/salva e l'anteprima del DDL che verrà eseguito.
+#[allow(clippy::too_many_arguments)]
+fn schema_section_ui(
+    ui: &mut egui::Ui,
+    r: &QueryResult,
+    state: &mut SchemaState,
+    section: Section,
+    table: &str,
+    saving: bool,
+    action: &mut Option<Action>,
+    open_cell: &mut Option<(usize, usize)>,
+) {
+    let n_rows = r.rows.len();
+    let script = schema_edit::build(section, table, r, &state.edits);
+    let n = state.edits.count();
+    let can_save = !saving && matches!(&script, Ok(s) if !s.is_empty());
+
+    ui.horizontal(|ui| {
+        if schema_edit::insertable(section)
+            && ui
+                .add_enabled(!saving, egui::Button::new("Nuova riga"))
+                .on_hover_text("Aggiunge una riga da compilare")
+                .clicked()
+        {
+            state.edits.inserted.push(vec![String::new(); r.columns.len()]);
+            state.selected_row = Some(n_rows + state.edits.inserted.len() - 1);
+        }
+        if ui
+            .add_enabled(!saving && state.selected_row.is_some(), egui::Button::new("🗑 Elimina riga"))
+            .on_hover_text("Segna la riga selezionata per l'eliminazione")
+            .clicked()
+            && let Some(sel) = state.selected_row
+        {
+            if sel < n_rows {
+                if !state.edits.deleted.remove(&sel) {
+                    state.edits.deleted.insert(sel);
+                }
+            } else if sel - n_rows < state.edits.inserted.len() {
+                state.edits.inserted.remove(sel - n_rows);
+                state.selected_row = None;
+            }
+        }
+        let shortcut = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
+        if ui
+            .add_enabled(can_save, egui::Button::new(format!("💾 Salva ({n})")))
+            .clicked()
+            || (shortcut && can_save)
+        {
+            *action = Some(Action::SaveSchema(section));
+        }
+        if ui.add_enabled(n > 0, egui::Button::new("✖ Annulla modifiche")).clicked() {
+            state.edits = Edits::default();
+            state.editing = None;
+        }
+        ui.weak("Frecce/Tab per muoversi · Invio, F2 o scrivi per modificare · Maiusc+Invio apre il valore · Canc elimina riga");
+    });
+
+    match &script {
+        Ok(s) if !s.is_empty() => {
+            egui::CollapsingHeader::new(format!("SQL da eseguire ({})", s.len()))
+                .default_open(true)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(90.0).show(ui, |ui| {
+                        for stmt in s {
+                            ui.add(egui::Label::new(egui::RichText::new(format!("{stmt};")).monospace()));
+                        }
+                    });
+                });
+        }
+        Err(e) => {
+            ui.colored_label(palette(ui).error, e.as_str());
+        }
+        _ => {}
+    }
+
+    let (_, clicked, _) = render_results_table(
+        ui,
+        r,
+        state.selected_row,
+        open_cell,
+        Some(crate::edit::GridEdit {
+            edits: &mut state.edits,
+            editing: &mut state.editing,
+            sel: &mut state.sel,
+        }),
+    );
+    if clicked.is_some() {
+        state.selected_row = clicked;
+    }
+}
+
+/// Finestra del valore di una cella. Con `edits` (griglia modificabile) il
+/// testo include le modifiche in sospeso e si può modificare.
+fn make_viewer(
+    result: &QueryResult,
+    edits: Option<&Edits>,
+    scope: Option<Section>,
+    title: String,
+    row: usize,
+    col: usize,
+) -> Option<ValueViewer> {
+    let text = match edits {
+        Some(e) if row < result.rows.len() + e.inserted.len() => {
+            edit::current_text(result, e, row, col)
+        }
+        _ => cell_text(result.rows.get(row)?.get(col)?),
+    };
+    let editable = edits.is_some_and(|e| {
+        edit::col_editable(result, col, row >= result.rows.len()) && !e.deleted.contains(&row)
+    });
+    Some(ValueViewer {
+        title,
+        orig: text.clone(),
+        text,
+        target: editable.then_some((row, col)),
+        scope,
+        editable,
+    })
 }

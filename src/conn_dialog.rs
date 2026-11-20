@@ -1,0 +1,273 @@
+use crate::connections::{self, SavedConnection, Store};
+use crate::db::oracle::OracleConnection;
+use std::sync::mpsc::{self, Receiver};
+
+#[derive(Default, Clone)]
+struct Draft {
+    id: Option<u64>,
+    name: String,
+    host: String,
+    port: String,
+    service: String,
+    user: String,
+    /// Vuota = lascia invariata quella salvata.
+    password: String,
+    show_password: bool,
+}
+
+impl Draft {
+    fn new() -> Self {
+        Self {
+            port: "1521".into(),
+            ..Default::default()
+        }
+    }
+
+    fn from(c: &SavedConnection) -> Self {
+        Self {
+            id: Some(c.id),
+            name: c.name.clone(),
+            host: c.host.clone(),
+            port: c.port.to_string(),
+            service: c.service_name.clone(),
+            user: c.username.clone(),
+            password: String::new(),
+            show_password: false,
+        }
+    }
+
+    fn to_saved(&self, id: u64) -> Result<SavedConnection, String> {
+        let port: u16 = self.port.trim().parse().map_err(|_| "Porta non valida")?;
+        for (v, what) in [
+            (&self.name, "Nome"),
+            (&self.host, "Host"),
+            (&self.service, "Service name"),
+            (&self.user, "Utente"),
+        ] {
+            if v.trim().is_empty() {
+                return Err(format!("{what} obbligatorio"));
+            }
+        }
+        Ok(SavedConnection {
+            id,
+            name: self.name.trim().into(),
+            host: self.host.trim().into(),
+            port,
+            service_name: self.service.trim().into(),
+            username: self.user.trim().into(),
+        })
+    }
+}
+
+pub enum DialogEvent {
+    Saved(u64),
+    Deleted(u64),
+}
+
+#[derive(Default)]
+pub struct ConnDialog {
+    pub open: bool,
+    draft: Draft,
+    test_rx: Option<Receiver<Result<(), String>>>,
+    /// (successo, testo)
+    message: Option<(bool, String)>,
+}
+
+impl ConnDialog {
+    pub fn open_new(&mut self) {
+        self.open = true;
+        self.draft = Draft::new();
+        self.message = None;
+    }
+
+    pub fn open_edit(&mut self, c: &SavedConnection) {
+        self.open = true;
+        self.draft = Draft::from(c);
+        self.message = None;
+    }
+
+    fn start_test(&mut self, ctx: &egui::Context) {
+        let id = self.draft.id.unwrap_or(0);
+        let saved = match self.draft.to_saved(id) {
+            Ok(s) => s,
+            Err(e) => {
+                self.message = Some((false, e));
+                return;
+            }
+        };
+        let password = if self.draft.password.is_empty() && self.draft.id.is_some() {
+            match connections::get_password(id) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.message = Some((false, e));
+                    return;
+                }
+            }
+        } else {
+            self.draft.password.trim_end_matches(['\r', '\n']).to_string()
+        };
+        let cfg = saved.config_with(password);
+        let (tx, rx) = mpsc::channel();
+        self.test_rx = Some(rx);
+        self.message = None;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = OracleConnection::connect(&cfg).map(|_| ()).map_err(|e| e.to_string());
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context, store: &mut Store) -> Vec<DialogEvent> {
+        let mut events = Vec::new();
+        if !self.open {
+            return events;
+        }
+        if let Some(rx) = &self.test_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.test_rx = None;
+            self.message = Some(match res {
+                Ok(()) => (true, "Connessione riuscita".into()),
+                Err(e) => (false, e),
+            });
+        }
+
+        let mut open = self.open;
+        let mut save = false;
+        let mut delete = false;
+        let mut test = false;
+        let mut select: Option<Option<u64>> = None;
+        egui::Window::new("Connessioni")
+            .open(&mut open)
+            .default_size([640.0, 340.0])
+            .resizable(true)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(170.0);
+                        ui.strong("Salvate");
+                        egui::ScrollArea::vertical()
+                            .id_salt("conn_list")
+                            .max_height(240.0)
+                            .show(ui, |ui| {
+                                for c in &store.connections {
+                                    if ui
+                                        .selectable_label(self.draft.id == Some(c.id), &c.name)
+                                        .clicked()
+                                    {
+                                        select = Some(Some(c.id));
+                                    }
+                                }
+                            });
+                        if ui.button("＋ Nuova").clicked() {
+                            select = Some(None);
+                        }
+                    });
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        egui::Grid::new("conn_form").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                            let d = &mut self.draft;
+                            let field = |ui: &mut egui::Ui, label: &str, v: &mut String| {
+                                ui.label(label);
+                                ui.add(egui::TextEdit::singleline(v).desired_width(300.0));
+                                ui.end_row();
+                            };
+                            field(ui, "Nome", &mut d.name);
+                            field(ui, "Host", &mut d.host);
+                            field(ui, "Porta", &mut d.port);
+                            field(ui, "Service name", &mut d.service);
+                            field(ui, "Utente", &mut d.user);
+                            ui.label("Password");
+                            let hint = if d.id.is_some() { "(invariata)" } else { "" };
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut d.password)
+                                        .password(!d.show_password)
+                                        .hint_text(hint)
+                                        .desired_width(270.0),
+                                );
+                                ui.toggle_value(&mut d.show_password, "👁");
+                            });
+                            ui.end_row();
+                        });
+                        ui.add_space(6.0);
+                        ui.weak("La password è salvata cifrata nella cartella di configurazione dell'utente.");
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let testing = self.test_rx.is_some();
+                            if ui.add_enabled(!testing, egui::Button::new("Test connessione")).clicked() {
+                                test = true;
+                            }
+                            if ui.button("Salva").clicked() {
+                                save = true;
+                            }
+                            if ui
+                                .add_enabled(self.draft.id.is_some(), egui::Button::new("Elimina"))
+                                .clicked()
+                            {
+                                delete = true;
+                            }
+                            if testing {
+                                ui.spinner();
+                            }
+                        });
+                        if let Some((ok, msg)) = &self.message {
+                            let color = if *ok {
+                                egui::Color32::from_rgb(0x2e, 0x9e, 0x44)
+                            } else {
+                                egui::Color32::from_rgb(200, 0, 0)
+                            };
+                            ui.colored_label(color, msg.as_str());
+                        }
+                    });
+                });
+            });
+        self.open = open;
+
+        if let Some(sel) = select {
+            self.message = None;
+            self.draft = match sel.and_then(|id| store.get(id)) {
+                Some(c) => Draft::from(c),
+                None => Draft::new(),
+            };
+        }
+        if test {
+            self.start_test(ctx);
+        }
+        if save {
+            let id = self.draft.id.unwrap_or_else(|| store.alloc_id());
+            match self.draft.to_saved(id) {
+                Err(e) => self.message = Some((false, e)),
+                Ok(saved) => {
+                    let mut err = None;
+                    if !self.draft.password.is_empty()
+                        && let Err(e) = connections::set_password(id, &self.draft.password)
+                    {
+                        err = Some(e);
+                    }
+                    store.upsert(saved);
+                    if let Err(e) = store.save() {
+                        err = Some(e);
+                    }
+                    self.draft.id = Some(id);
+                    self.draft.password.clear();
+                    self.message = Some(match err {
+                        Some(e) => (false, e),
+                        None => (true, "Salvata".into()),
+                    });
+                    events.push(DialogEvent::Saved(id));
+                }
+            }
+        }
+        if delete && let Some(id) = self.draft.id {
+            store.remove(id);
+            let _ = store.save();
+            self.draft = Draft::new();
+            self.message = None;
+            events.push(DialogEvent::Deleted(id));
+        }
+        events
+    }
+}
