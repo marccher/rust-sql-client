@@ -1,0 +1,163 @@
+# Rust SQL Client (egui) — base di conoscenza del progetto
+
+Client SQL leggero in stile DBeaver per Oracle, scritto in Rust con `egui`/`eframe`.
+Obiettivo: poca memoria (release ≈ 100–120 MB con wgpu) e comportamento/aspetto come DBeaver.
+Lingua dell'interfaccia e delle risposte: italiano.
+
+## Comandi
+
+```
+cargo build --release          # sempre release: la debug usa ~550 MB
+cargo run --release
+cargo test --release           # 31 test (sql_split, completion, credenziali, edit, schema_edit, timestamp)
+```
+
+- Non testare mai contro DB reali senza che l'utente lo sappia: i login falliti possono bloccare l'account.
+- Per provare l'avvio senza toccare la config reale: `HOME=/tmp/x ./target/release/rust_sql_client` (da una cartella senza `.env`).
+- Su macOS `sed -i` richiede `''`. Non usare `pkill`: usare `kill <PID>`.
+
+## Struttura (`src/`)
+
+| File | Ruolo |
+|---|---|
+| `main.rs` | Entry point, carica `.env` (solo per l'import iniziale), lancia eframe |
+| `app.rs` | Orchestrazione: layout, tab, sessioni, esecuzione query, caricamenti ausiliari, salvataggio workspace |
+| `tab.rs` | `QueryTab`, `TabKind` (Query/Object), `Section`, `ValueViewer`, `SchemaState`, `PAGE_SIZE = 200` |
+| `edit.rs` | Modifica dei risultati: `Edits`, `EditCell`, `GridEdit`, `rewrite_for_edit` (SELECT → SELECT con ROWID), `build_statements` (INSERT/UPDATE/DELETE), letterali SQL |
+| `export.rs` | Esportazione CSV/xlsx a pagine (1000 righe) in streaming, con `Job` (progresso, annulla) |
+| `schema_edit.rs` | Modifica della struttura tabella (colonne, vincoli, FK, indici, trigger) → DDL |
+| `view.rs` | Temi (DBeaver chiaro/scuro), griglia (stile DBeaver, editing, tastiera), vista Record, finestra valore cella (modificabile) |
+| `navigator.rs` | Albero a sinistra: connessione → schema → categorie → oggetti (caricati in modo lazy) |
+| `conn_dialog.rs` | Finestra "Connessioni" (nuova/modifica/test/salva/elimina) |
+| `connections.rs` | Persistenza connessioni + password (vedi sotto) |
+| `workspace.rs` | Salva/ripristina tab di query, tab attivo, tema (`workspace.json`) |
+| `schema.rs` | Cache metadati (tabelle, colonne, oggetti) per completamento e navigatore |
+| `completion.rs` / `completion_ui.rs` | Analisi del contesto e popup di autocompletamento |
+| `object_sql.rs` | SQL per dati, colonne, vincoli, FK, riferimenti, trigger, indici, DDL/sorgente |
+| `sql_split.rs` | Separazione degli statement, rilevamento PL/SQL |
+| `db/` | Trait `DbConnection` (execute_query, set_autocommit, commit, rollback, interrupter), `QueryResult`, pool (`pool.rs`), driver Oracle (`oracle.rs`) |
+| `vendor/oracledb/` | Copia locale e modificata del driver Oracle thin (vedi sotto) |
+
+## Funzionalità implementate
+
+- **Editor multi-statement**: Cmd/Ctrl+Invio esegue lo statement sotto il cursore o la selezione. Statement separati da `;` o riga vuota; i blocchi PL/SQL finiscono con una riga `/`.
+- **Layout**: editor a tutta altezza all'apertura; dopo la prima esecuzione compare il pannello ridimensionabile con la tabella sotto.
+- **Risultati**: colonna `#` con il numero di riga, caricamento automatico di altre 200 righe a fine scroll, vista Grid e vista Record (◀ ▶, con l'icona di tipo accanto al nome di ogni colonna come nella griglia), finestra col valore completo (CLOB) aperta da menu tasto destro "Visualizza / modifica valore", Maiusc+Invio, o doppio click su CLOB/testi lunghi/multi-riga (nelle griglie non modificabili anche doppio click su qualsiasi cella).
+- **DML/DDL/PL/SQL**: eseguiti senza paginazione; messaggio "N righe interessate". Auto-commit di default, oppure transazione manuale (vedi sotto).
+- **Paginazione**: si accoda `OFFSET :1 ROWS FETCH NEXT :2 ROWS ONLY` alla query (non si avvolge in una subquery, per evitare ORA-00918 con colonne duplicate nei join). Si avvolge solo se la query ha già FETCH/OFFSET/FOR.
+- **Autocompletamento**: Ctrl+Space o `.`; 10 righe; tabelle dopo FROM/JOIN/UPDATE/INTO, colonne per `alias.`, tabelle per `schema.`.
+- **Navigatore**: tabelle, viste, viste materializzate, sequenze, funzioni, procedure, package, trigger, tipi. Filtro, menu contestuale (Nuovo editor SQL, Aggiorna, …; nessun "Disconnetti": la sessione si riapre da sola al click), doppio click apre l'oggetto. Le connessioni non attive usano il colore di testo normale (leggibile); gli errori di connessione usano lo stesso rosso `palette(ui).error` dell'errore sopra l'editor, adattato al tema.
+- **Tab oggetto**: tabelle → Dati, Colonne, Vincoli, Foreign keys, Riferimenti, Trigger, Indici, DDL. Viste → Dati, Colonne, Trigger, DDL. Codice PL/SQL → Sorgente. Il DDL di tabelle/viste è completo (indici, FK, trigger, commenti, grant, via `DBMS_METADATA`).
+- **Tab di query**: nome = nome della connessione (con `(1)`, `(2)` se più tab sulla stessa); testo SQL, connessione, tab attivo e tema salvati e ripristinati.
+- **Barra dei tab**: i controlli a destra (Connessioni…, tema) hanno sempre il loro spazio; i tab stanno in una `ScrollArea` orizzontale (senza barra) e scorrono da soli fino al tab attivo quando cambia. Menu **▾** con l'elenco di tutti i tab, **+** per un nuovo tab. Cliccando un tab questo prende il focus: con il focus **←/→** passano al tab precedente/successivo (il focus segue il tab, via `focus_tab` in temp data). Tab/Maiusc+Tab NON sono gestiti (saltavano 2 tab per via di ×); la **×** usa `Sense::CLICK` (non focalizzabile) ed è associata al suo tab.
+- **Barra sopra l'editor**: nessuna combo della connessione nel tab (la connessione si sceglie dal navigatore); la barra va a capo (`horizontal_wrapped`) così lo stato/errore di esecuzione non viene tagliato quando si restringe la finestra.
+- **Zoom**: lo zoom egui (Cmd/Ctrl + e −) è salvato in `workspace.json` e ripristinato all'avvio.
+- **Temi**: chiaro e scuro in stile DBeaver; nel tema chiaro il testo dei widget è quasi nero (`fg_stroke` `#101010`, nero in hover/attivo) invece del grigio 60 di egui, `[NULL]` `#808080`; i bottoni (`widgets.inactive`) hanno sfondo più scuro dello sfondo del pannello e un bordo visibile in entrambi i temi (chiaro: `#d9d9d9`/bordo `#b4b4b4`; scuro: `#55595c`/bordo `#707477`); `apply_theme` imposta gli stessi visuals su entrambi i temi egui (altrimenti all'avvio vale il tema di sistema).
+
+### Esportazione (CSV / Excel)
+
+Menu **⤓ Esporta** nella barra dei risultati (query e sezione Dati dei tab oggetto): CSV o xlsx, selettore file nativo (`rfd`). Esporta **tutte** le righe della query (non solo quelle caricate), rieseguendola a pagine da 1000 (`OFFSET/FETCH`, come la paginazione: senza `ORDER BY` l'ordine tra pagine non è garantito) su una connessione propria del pool, quindi non vede le modifiche non confermate di una transazione manuale. Memoria costante: il CSV è scritto a flusso (RFC 4180, `,`, CRLF, UTF-8 senza BOM; NULL = vuoto); l'xlsx usa `rust_xlsxwriter` con feature `constant_memory` (numeri come numeri, intestazione in grassetto, max 1.048.576 righe e 32.767 caratteri per cella). Progresso e **✖ Annulla** nella barra; in caso di errore/annullamento il file parziale è cancellato. Costo: ~+1 MB di binario.
+
+### Transazione manuale, commit e rollback
+
+- Checkbox **"Transazione manuale"** per tab di query: il tab tiene una connessione dedicata (`QueryTab::tx_conn`, creata al primo uso con `set_autocommit(false)`), bottoni **✔ Commit** / **↩ Rollback** abilitati solo con modifiche pendenti (`dirty`), avviso "● modifiche non confermate".
+- Il checkbox si blocca finché ci sono modifiche pendenti. Chiudere il tab con modifiche pendenti chiude la connessione (rollback implicito, senza conferma).
+- `OracleConnection::is_alive` è `false` in modalità manuale: la connessione non torna mai nel pool in quello stato. In modalità manuale un errore SQL non scarta la connessione (si perderebbe il lavoro non confermato).
+- Il DDL Oracle fa commit implicito e non è annullabile.
+
+### Modifica diretta dei dati (stile DBeaver)
+
+- Modificabili: tab oggetto di tipo TABLE (sezione Dati) e risultati di SELECT semplici su una tabella (colonne semplici o `*`, niente alias/join/GROUP BY/funzioni; `WHERE`/`ORDER BY` ammessi). Viste e query complesse restano in sola lettura.
+- Meccanismo: `edit::rewrite_for_edit` riscrive la query in `SELECT ROWID AS "__ROWID__", ...`; il worker prova la versione riscritta e, se fallisce (vista, ecc.), ripiega sulla query originale. `extract_rowids` sposta il ROWID in `QueryResult::rowids` e imposta `source_table`. Con "Carica altre" si riscrive solo se il risultato era già modificabile.
+- Le modifiche sono **staged** in `QueryTab::edits` (`Edits`: celle modificate, righe da eliminare, righe nuove) e scritte solo con **💾 Salva** / Cmd+Ctrl+S. Stringa vuota = NULL (Oracle tratta `''` come NULL). Colori: giallo modificata, verde nuova, rosso da eliminare.
+- Salvataggio tutto-o-niente (`start_save`): in transazione manuale usa `SAVEPOINT edit_save` + `ROLLBACK TO SAVEPOINT`, altrimenti una transazione dedicata confermata solo se tutto riesce. UPDATE/DELETE devono toccare esattamente 1 riga (altrimenti errore: riga cambiata/cancellata). Dopo il salvataggio la query viene rieseguita (`rerun`). In caso di errore le modifiche restano in staging e i bottoni (Nuova riga, 🗑, 💾) restano attivi: sono disabilitati solo mentre lo stato è `Running`.
+- Letterali (`edit::literal`): DATE/TIMESTAMP → `DATE '..'` / `TIMESTAMP '..'`, numeri senza apici se parsabili, testo con apici raddoppiati. BLOB/RAW/BFILE non modificabili. Tipi colonna in `QueryResult::col_types`.
+- Tastiera della griglia (`view::handle_grid_keys`, attiva solo se nessun campo di testo ha il focus): frecce, Tab/Maiusc+Tab (conferma la cella e apre la successiva), Invio/F2 o digitare per modificare, Esc annulla, Canc segna/ripristina l'eliminazione della riga, Maiusc+Invio apre la finestra del valore. Scroll verticale con `scroll_to_row`; **scroll orizzontale calcolato a mano** (l'`ScrollArea` verticale interna di `TableBuilder` assorbe i `scroll_to_rect`): si cattura il rect della cella selezionata e si imposta `horizontal_scroll_offset` al frame successivo.
+- Finestra del valore (`show_value_viewer`): se la cella è modificabile ha **✔ Applica** / **↩ Ripristina** (applica allo staging, poi si salva dalla griglia); funziona anche per righe nuove e per le schede struttura.
+
+### Modifica della struttura tabella
+
+Solo per tab TABLE, sezioni Colonne, Vincoli, Foreign keys, Indici, Trigger (Riferimenti sola lettura). Stessa griglia, tastiera e barra (Nuova riga, 🗑, 💾, ✖) più l'**anteprima del DDL** da eseguire. `schema_edit::mark_columns` marca le colonne in `col_types` con `READONLY` (mai modificabile) o `NEWONLY` (solo nelle righe nuove); `edit::col_editable` le interpreta.
+
+| Sezione | Modifica | Aggiunta | Eliminazione |
+|---|---|---|---|
+| Colonne | nome (RENAME), tipo, Nullable Y/N, commento | ADD | DROP COLUMN |
+| Vincoli | nome, stato ENABLED/DISABLED | PRIMARY KEY/UNIQUE/CHECK | DROP CONSTRAINT |
+| Foreign keys | nome, stato | FOREIGN KEY .. REFERENCES (ON DELETE CASCADE/SET NULL) | DROP CONSTRAINT |
+| Indici | nome (RENAME) | CREATE [UNIQUE] INDEX | DROP INDEX |
+| Trigger | stato | — | DROP TRIGGER |
+
+Ordine di esecuzione: drop, rename, modify, add. Esecuzione sequenziale che si ferma al primo errore (`start_schema_save`, riporta quante istruzioni sono state eseguite); dopo il salvataggio si azzerano cache schema, aux e DDL. Il valore di default delle colonne non è modificabile (`data_default` è LONG).
+
+### Interruzione delle query
+
+Bottone **⏹ Interrompi** (rosso, testo bianco, `stop_button()`) mentre una query gira: occupa lo stesso posto di **▶ Esegui** nei tab di query e di **⟳ Ricarica** nei tab oggetto (non è un bottone aggiuntivo). Il tab torna libero solo quando la query è davvero terminata (nessun "detach" immediato, per non lasciare connessioni occupate). `OracleConnection::interrupter()` restituisce una closure che chiama `oracledb::InterruptHandle::interrupt`, che scrive sul socket un **marker di interruzione** (`MARKER_TYPE_INTERRUPT`); il thread in attesa riceve il marker, esegue il reset del protocollo (già presente nel driver) e fallisce con **ORA-01013**. Il server annulla l'istruzione per intero (nessun commit in auto-commit; in transazione manuale restano le modifiche precedenti) e la connessione resta valida (`execute_query` non la marca `poisoned` per ORA-01013 e fa un rollback di sicurezza in auto-commit). Con TLS (`tcps`) non si può scrivere sul socket dall'esterno: si ripiega su `shutdown` del socket. Non interrompibili: salvataggio modifiche, caricamento colonne/indici/DDL.
+
+### Stile della griglia (copia di DBeaver)
+
+Niente linee di griglia; righe alternate (azzurro `#eaf3fd`/bianco in chiaro), hover e selezione; intestazione bianca con linea rossa sotto, separatori verticali leggeri e icona di tipo (`123`, `A-Z`, 🕒); colonna `#` con sfondo intestazione; padding 6 px a sinistra e a destra (anche per i numeri allineati a destra); numeri in blu, senza separatore delle migliaia; larghezze colonna calcolate da intestazione + primi 60 valori (70–380 px); `item_spacing` azzerato nella tabella per avere fasce continue; timestamp mostrati come `2025-06-04 12:10:44.000` (`oracle::format_timestamp`). Il pannello navigatore è largo 320 px e non va a capo (scroll orizzontale).
+
+## Cartella di configurazione
+
+macOS `~/Library/Application Support/rust-sql-client/`, Windows `%APPDATA%\rust-sql-client\`, Linux `~/.config/rust-sql-client/`:
+
+- `connections.json` — connessioni (senza password)
+- `credentials.json` + `credentials.key` — password cifrate AES-256-GCM, chiave casuale con permessi 0600 (come DBeaver: protegge da letture casuali, non da chi ha accesso alla cartella)
+- `workspace.json` — tab di query, tab attivo, tema, zoom dell'interfaccia (`zoom`, da Cmd/Ctrl + e −; valori fuori da 0.5–4.0 ignorati)
+
+Al primo avvio (senza `connections.json`) le variabili `ORA_HOST/PORT/SERVICE/USER/PASSWORD` del `.env` vengono importate come connessione.
+
+**Password**: `connections.rs` ha `enum Backend { File, Keyring }` con `const BACKEND = Backend::File`. Il backend Keyring (macOS Keychain / Windows Credential Manager / Linux Secret Service, crate `keyring`) è tenuto pronto ma **disattivato**: su macOS chiedeva la password a ogni avvio. Nessuna migrazione automatica dal Keychain.
+
+## Driver Oracle: `vendor/oracledb` (modificato)
+
+Il crate `oracledb 26.0.0-beta.5` (thin, pure Rust) è copiato in `vendor/oracledb` e usato con `path`. Modifiche fatte:
+
+1. **Verifier 10G (`0x939`) e 11G (`0x1b25`)** in `src/messages/auth.rs` (`generate_verifier_legacy`). Prima il driver gestiva solo il 12c (`0x4815`) e dava ORA-01017 con password giuste.
+   - 10G: chiave = hash DES di utente+password maiuscoli (verificato con SCOTT/TIGER → `F894844C34402B67`), AES-128.
+   - 11G: chiave = SHA-1(password+salt)+4 zeri, AES-192.
+   - In entrambi i casi la chiave combinata si deriva con PBKDF2-HMAC-SHA512 da `hex(client[..n] ‖ server[..n])`, salt `AUTH_PBKDF2_CSK_SALT`, iterazioni `AUTH_PBKDF2_SDER_COUNT` (n = 16 per 10G, 24 per 11G). Il flag del verifier arriva nel campo `flags` di `AUTH_VFR_DATA`.
+   - Il 10G è stato verificato contro un server reale; l'**11G no**.
+   - Tipi di verifier sconosciuti → errore leggibile (via `Message::take_pre_process_error`), non panic.
+2. **Native Network Encryption non supportata**: il `todo!()` in `connect.rs` è stato sostituito con un errore. I server con `SQLNET.ENCRYPTION_SERVER=REQUIRED` (o checksum REQUIRED) non sono raggiungibili con questo driver.
+3. `OracleConnection::connect` usa `catch_unwind`; il profilo release **non** usa più `panic = "abort"`.
+4. **`InterruptHandle`** (`connection/mod.rs`, `transport.rs`, `client/mod.rs`, `conn_impl.rs`, esportato in `lib.rs`): `Connection::interrupt_handle()` restituisce un handle `Send + Sync` con una copia del socket e il pacchetto marker di interruzione già costruito (header a 4 o 6 byte secondo `full_packet_size`). Va richiesto dopo la connessione.
+
+Dipendenze aggiunte al vendor: `des`, `sha1`. La copia locale non riceve aggiornamenti del crate originale.
+
+## Limiti noti e idee future
+
+- Interrompi, salvataggio modifiche e caricamenti ausiliari: vedi i limiti nelle rispettive sezioni; l'interruzione non è stata testata su un server reale.
+- Modifica dati: nessuna richiesta di conferma se si riesegue la query con modifiche in sospeso (vengono scartate); la vista Record non è modificabile; manca il filtro risultati e l'ordinamento per colonna di DBeaver.
+- L'albero mostra solo lo schema dell'utente connesso; il completamento per FROM suggerisce solo tabelle dello schema corrente.
+- Per i vincoli CHECK non si mostra la condizione (colonna LONG); le query usano `LISTAGG` (Oracle ≥ 11.2).
+- Se `Ctrl+Space` non funziona: può essere intercettato dallo switch della tastiera di macOS.
+- Per DB che richiedono NNE: serve il crate `oracle` (ODPI-C) con Oracle Instant Client come backend alternativo, oppure TCPS.
+- I risultati delle query non sono salvati nel workspace; i tab oggetto non vengono ripristinati.
+- Da valutare: virtualizzazione delle liste lunghe nel navigatore, export risultati, migrazione dal Keychain, test live del verifier 11G.
+
+## Note tecniche egui 0.36 / eframe
+
+- `eframe` con feature di default (wgpu): `glow` è stato provato e dava più memoria in uso reale.
+- API: `egui::Panel::top/left(...).resizable(true)`; indici del cursore come `CharIndex` (`.into()`); `TextEditState::load/store`; `ui.ctx().copy_text(..)`; `&str` come buffer di sola lettura per `CodeEditor`.
+- `TableBuilder` ha una `ScrollArea` verticale interna che scarta i `scroll_target` (anche orizzontali): per scrollare in orizzontale verso una cella usare `horizontal_scroll_offset` sull'`ScrollArea` esterna. `consume_key` va chiamato prima dei widget (es. Tab, altrimenti sposta il focus).
+- Le label selezionabili catturano il doppio click: usare `.selectable(false)` nelle celle. egui mostra un tooltip automatico sul testo troncato.
+- `egui_extras` `row.col` restituisce `(Rect, Response)`; serve `sense(Sense::click())` per i click per cella.
+- `egui_code_editor` non supporta le keyword in grassetto come DBeaver.
+- Le azioni UI si raccolgono nei closure e si applicano dopo (i campi di `self` sono già presi in prestito dalla UI).
+- Il pool di connessioni è lazy: la connessione parte al primo `acquire`.
+
+## Cronologia delle decisioni principali
+
+1. Memoria: la build debug usava ~550 MB, la release ~120 MB; si è confermato wgpu.
+2. `.gitignore`: `/target`, `.env`, `.idea/`, `.vscode/`, `.DS_Store`.
+3. UI → stile DBeaver (chiaro/scuro, griglia, record, CLOB, autocompletamento, DML/DDL).
+4. Gestione connessioni con finestre, albero schema, tab oggetto; password prima nel Keychain, poi su file cifrato.
+5. Problema di login su un DB: causa = verifier 10G non supportato dal driver → vendor + patch (prima tentativo con chiave DES pura fallito: serviva la derivazione PBKDF2, scoperta confrontando con `go-ora`, che si connetteva con la stessa password).
+6. Crash all'avvio di un test di connessione: panic del driver (verifier non gestito / NNE) → errori leggibili e `catch_unwind`.
+7. Transazione manuale + commit/rollback; modifica diretta dei risultati (ROWID, staging, salvataggio atomico); tastiera della griglia come DBeaver.
+8. Stile della griglia riallineato a DBeaver tramite confronto di screenshot (righe alternate, intestazione, padding, timestamp, numeri blu).
+9. Modifica della struttura tabella (colonne, vincoli, FK, indici, trigger) con anteprima del DDL.
+10. Interruzione delle query: primo tentativo con chiusura del socket (perdeva la connessione e la transazione manuale), poi marker di interruzione nel driver (ORA-01013, rollback dell'istruzione, connessione mantenuta).
+11. Zoom persistente, contrasto del tema chiaro, barra dei tab con scroll/menu/frecce, bottone Salva riattivato dopo un errore.
+12. Esportazione CSV/xlsx in streaming; interruzione con escalation (dopo 3 s chiusura del socket); × attaccata al tab.

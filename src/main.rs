@@ -25,10 +25,8 @@ fn main() -> eframe::Result<()> {
     dotenvy::dotenv().ok();
 
     let mut viewport = egui::ViewportBuilder::default().with_inner_size([1150.0, 720.0]);
-
-    #[cfg(target_os = "macos")]
-    {
-        viewport = viewport.with_icon(egui::IconData::default());
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../icon.png")) {
+        viewport = viewport.with_icon(icon);
     }
 
     let options = eframe::NativeOptions {
