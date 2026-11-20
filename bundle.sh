@@ -2,7 +2,7 @@
 set -e
 
 # --- CONFIGURAZIONE ---
-APP_NAME="Client SQL"                  # Il nome che vedrai nel Finder, Spotlight e Dock
+APP_NAME="Rust SQL Client"                  # Il nome che vedrai nel Finder, Spotlight e Dock
 BUNDLE_ID="com.tuonome.clientsql"      # Identificativo univoco dell'app
 ICON_PNG="icon.png"                    # Opzionale: metti un PNG 1024x1024 nella root del progetto
 

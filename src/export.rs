@@ -47,7 +47,7 @@ fn csv_field(s: &str) -> String {
 }
 
 fn csv_line(cells: impl Iterator<Item = String>) -> String {
-    let mut line = cells.collect::<Vec<_>>().join(",");
+    let mut line = cells.collect::<Vec<_>>().join(";");
     line.push_str("\r\n");
     line
 }
