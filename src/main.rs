@@ -1,15 +1,45 @@
 mod app;
+mod conn_dialog;
+mod connections;
+mod completion;
+mod completion_ui;
+mod schema;
+mod schema_edit;
 mod db;
+mod edit;
+mod editor_tools;
+mod export;
+mod navigator;
+mod object_sql;
+mod sql_split;
 mod tab;
+mod view;
+mod workspace;
+
+
+
 
 fn main() -> eframe::Result<()> {
-    // .env opzionale: le variabili ORA_* possono arrivare anche dall'ambiente.
+    // .env opzionale: alla prima esecuzione le variabili ORA_* vengono importate
+    // come connessione salvata; poi si gestisce tutto dalla finestra Connessioni.
     dotenvy::dotenv().ok();
 
+    let mut viewport = egui::ViewportBuilder::default().with_inner_size([1150.0, 720.0]);
+
+    #[cfg(target_os = "macos")]
+    {
+        viewport = viewport.with_icon(egui::IconData::default());
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1150.0, 720.0]),
+        viewport,
         ..Default::default()
     };
+
+    // let options = eframe::NativeOptions {
+    //     viewport: egui::ViewportBuilder::default().with_inner_size([1150.0, 720.0]),
+    //     ..Default::default()
+    // };
 
     eframe::run_native(
         "Rust SQL Client",
