@@ -1172,6 +1172,11 @@ impl eframe::App for SqlClientApp {
         let mut nav_actions: Vec<NavAction> = Vec::new();
 
         let labels = query_tab_labels(&self.tabs, &self.store);
+        let tab_colors: Vec<Option<egui::Color32>> = self
+            .tabs
+            .iter()
+            .map(|t| t.conn.and_then(|c| self.store.get(c)).and_then(|c| c.egui_color()))
+            .collect();
         egui::Panel::top("tabs").show(ui, |ui| {
             ui.horizontal(|ui| {
                 let active = self.active_tab;
@@ -1213,7 +1218,11 @@ impl eframe::App for SqlClientApp {
                                       // tab e × formano un'unica coppia, senza spazio in mezzo
                                       ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 0.0;
-                                        let r = ui.selectable_label(i == active, label);
+                                        let mut btn = egui::Button::selectable(i == active, label);
+                                        if let Some(c) = tab_colors[i] {
+                                            btn = btn.fill(if i == active { c } else { c.gamma_multiply(0.5) });
+                                        }
+                                        let r = ui.add(btn);
                                         if r.clicked() {
                                             select = Some(i);
                                             r.request_focus();
@@ -1454,21 +1463,32 @@ impl eframe::App for SqlClientApp {
                     let has_output =
                         tab.result.is_some() || !matches!(tab.status, QueryStatus::Idle);
                     let panel_id = egui::Id::new(("editor_panel", tab.id));
+                    let conn_color = tab.conn.and_then(|c| self.store.get(c)).and_then(|c| c.egui_color());
                     let mut editor_ui = |ui: &mut egui::Ui| {
                             let row_h = ui
                             .fonts_mut(|f| f.row_height(&egui::FontId::monospace(FONT_SIZE)));
-                        let rows = ((ui.available_height() / row_h).floor() as usize).max(2);
                         let popup_open =
                             self.completion.as_ref().is_some_and(|p| p.tab_id == tab.id);
                         let keys = completion_ui::read_keys(ui, popup_open);
-                        let (output, _) = CodeEditor::default()
-                            .id_source(format!("editor_{}", tab.id))
-                            .with_rows(rows)
-                            .with_fontsize(FONT_SIZE)
-                            .with_theme(if self.dark { DBEAVER_DARK } else { DBEAVER_THEME })
-                            .with_numlines(true)
-                            .vscroll(true)
-                            .show(ui, &mut tab.sql, &self.syntax);
+                        let stroke = match conn_color {
+                            Some(c) => egui::Stroke::new(4.0, c),
+                            None => egui::Stroke::NONE,
+                        };
+                        let (output, _) = egui::Frame::new()
+                            .stroke(stroke)
+                            .inner_margin(0.0)
+                            .show(ui, |ui| {
+                                let rows = ((ui.available_height() / row_h).floor() as usize).max(2);
+                                CodeEditor::default()
+                                    .id_source(format!("editor_{}", tab.id))
+                                    .with_rows(rows)
+                                    .with_fontsize(FONT_SIZE)
+                                    .with_theme(if self.dark { DBEAVER_DARK } else { DBEAVER_THEME })
+                                    .with_numlines(true)
+                                    .vscroll(true)
+                                    .show(ui, &mut tab.sql, &self.syntax)
+                            })
+                            .inner;
                         let schema = tab.conn.and_then(|c| self.sessions.get(&c));
                         underline_spans(ui, &output, &error_spans(ui.ctx(), tab, schema));
                         if let Some((a, b)) = tab.find.jump.take() {
@@ -1507,6 +1527,7 @@ impl eframe::App for SqlClientApp {
                             .resizable(true)
                             .default_size(220.0)
                             .min_size(60.0)
+                            .frame(egui::Frame::NONE)
                             .show(ui, editor_ui);
                     } else {
                         editor_ui(ui);

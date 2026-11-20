@@ -10,6 +10,7 @@ struct Draft {
     port: String,
     service: String,
     user: String,
+    color: Option<[u8; 3]>,
     /// Vuota = lascia invariata quella salvata.
     password: String,
     show_password: bool,
@@ -31,6 +32,7 @@ impl Draft {
             port: c.port.to_string(),
             service: c.service_name.clone(),
             user: c.username.clone(),
+            color: c.color,
             password: String::new(),
             show_password: false,
         }
@@ -55,6 +57,7 @@ impl Draft {
             port,
             service_name: self.service.trim().into(),
             username: self.user.trim().into(),
+            color: self.color,
         })
     }
 }
@@ -138,6 +141,14 @@ impl ConnDialog {
         let mut delete = false;
         let mut test = false;
         let mut select: Option<Option<u64>> = None;
+        let mut used_colors: Vec<[u8; 3]> = Vec::new();
+        for c in store.connections.iter().filter(|c| Some(c.id) != self.draft.id) {
+            if let Some(rgb) = c.color
+                && !used_colors.contains(&rgb)
+            {
+                used_colors.push(rgb);
+            }
+        }
         egui::Window::new("Connessioni")
             .open(&mut open)
             .default_size([640.0, 340.0])
@@ -179,6 +190,25 @@ impl ConnDialog {
                             field(ui, "Porta", &mut d.port);
                             field(ui, "Service name", &mut d.service);
                             field(ui, "Utente", &mut d.user);
+                            ui.label("Colore");
+                            ui.horizontal(|ui| {
+                                let mut on = d.color.is_some();
+                                if ui.checkbox(&mut on, "").changed() {
+                                    d.color = on.then_some([215, 128, 134]);
+                                }
+                                if let Some(rgb) = d.color.as_mut() {
+                                    ui.color_edit_button_srgb(rgb);
+                                }
+                                // Scelta rapida tra i colori già usati da altre connessioni.
+                                for rgb in &used_colors {
+                                    let [r, g, b] = *rgb;
+                                    let swatch = egui::Button::new("").fill(egui::Color32::from_rgb(r, g, b)).min_size(egui::vec2(18.0, 18.0));
+                                    if ui.add(swatch).on_hover_text("Usa questo colore").clicked() {
+                                        d.color = Some(*rgb);
+                                    }
+                                }
+                            });
+                            ui.end_row();
                             ui.label("Password");
                             let hint = if d.id.is_some() { "(invariata)" } else { "" };
                             ui.horizontal(|ui| {

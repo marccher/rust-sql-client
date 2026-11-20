@@ -14,9 +14,16 @@ pub struct SavedConnection {
     pub port: u16,
     pub service_name: String,
     pub username: String,
+    /// Colore RGB opzionale per riconoscere la connessione (navigatore ed editor).
+    #[serde(default)]
+    pub color: Option<[u8; 3]>,
 }
 
 impl SavedConnection {
+    pub fn egui_color(&self) -> Option<egui::Color32> {
+        self.color.map(|[r, g, b]| egui::Color32::from_rgb(r, g, b))
+    }
+
     pub fn config_with(&self, password: String) -> ConnectionConfig {
         ConnectionConfig {
             host: self.host.clone(),
@@ -73,6 +80,7 @@ impl Store {
                 .unwrap_or(1521),
             service_name: std::env::var("ORA_SERVICE").unwrap_or_default(),
             username: std::env::var("ORA_USER").unwrap_or_default(),
+            color: None,
         };
         if let Ok(pw) = std::env::var("ORA_PASSWORD") {
             let _ = set_password(conn.id, &pw);
