@@ -42,6 +42,8 @@ const FONT_SIZE: f32 = 13.0;
 
 enum Action {
     Run(String),
+    /// Riesegue l'ultima query mantenendo l'ordinamento.
+    Resort,
     LoadMore,
     Commit,
     Rollback,
@@ -277,9 +279,6 @@ impl SqlClientApp {
         let offset = match sql {
             None => tab.result.as_ref().map_or(0, |r| r.rows.len()),
             Some(sql) => {
-                if tab.executed_sql != sql {
-                    tab.sort = None;
-                }
                 tab.executed_sql = sql;
                 tab.result = None;
                 tab.selected_row = None;
@@ -1117,7 +1116,7 @@ fn show_results(ui: &mut egui::Ui, tab: &mut QueryTab, action: &mut Option<Actio
                 Some(&mut tab.sort),
             );
             if tab.sort != sort_before {
-                *action = Some(Action::Run(tab.executed_sql.clone()));
+                *action = Some(Action::Resort);
             }
             if clicked.is_some() {
                 tab.selected_row = clicked;
@@ -1694,11 +1693,17 @@ impl eframe::App for SqlClientApp {
             && !matches!(self.tabs[tab_idx].status, QueryStatus::Running)
         {
             self.tabs[tab_idx].rerun = false;
-            let sql = self.tabs[tab_idx].executed_sql.clone();
-            action = Some(Action::Run(sql));
+            action = Some(Action::Resort);
         }
         match action {
-            Some(Action::Run(sql)) => self.start_query(&ctx, tab_idx, Some(sql)),
+            Some(Action::Run(sql)) => {
+                self.tabs[tab_idx].sort = None;
+                self.start_query(&ctx, tab_idx, Some(sql));
+            }
+            Some(Action::Resort) => {
+                let sql = self.tabs[tab_idx].executed_sql.clone();
+                self.start_query(&ctx, tab_idx, Some(sql));
+            }
             Some(Action::LoadMore) => self.start_query(&ctx, tab_idx, None),
             Some(Action::Commit) => self.start_tx_end(&ctx, tab_idx, true),
             Some(Action::Rollback) => self.start_tx_end(&ctx, tab_idx, false),
