@@ -1,3 +1,4 @@
+use crate::sql_split;
 use super::{CellValue, ConnectionConfig, DbConnection, DbError, QueryResult};
 
 pub struct OracleConnection {
@@ -5,6 +6,9 @@ pub struct OracleConnection {
     /// true dopo un errore: lo stato del protocollo è incerto, la connessione
     /// non va rimessa nel pool.
     poisoned: bool,
+    /// false = transazione manuale (commit/rollback espliciti).
+    autocommit: bool,
+    interrupt: Option<std::sync::Arc<oracledb::InterruptHandle>>,
 }
 
 /// Come leggere una colonna. Il tipo si decide UNA volta per colonna dai
@@ -66,25 +70,106 @@ fn is_select(sql: &str) -> bool {
     head.starts_with("SELECT") || head.starts_with("WITH") || head.starts_with('(')
 }
 
-/// Avvolge la query in una paginazione OFFSET/FETCH con bind variable.
-/// L'a-capo prima di `)` serve se la query finisce con un commento `-- ...`.
+/// Parole chiave al livello più esterno (fuori da parentesi, stringhe,
+/// identificatori tra virgolette e commenti), in maiuscolo.
+fn top_level_words(sql: &str) -> Vec<String> {
+    let c: Vec<char> = sql.chars().collect();
+    let (mut i, mut depth) = (0, 0usize);
+    let mut words = Vec::new();
+    while i < c.len() {
+        match c[i] {
+            '\'' | '"' => {
+                let q = c[i];
+                i += 1;
+                while i < c.len() && c[i] != q {
+                    i += 1;
+                }
+            }
+            '-' if c.get(i + 1) == Some(&'-') => {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '/' if c.get(i + 1) == Some(&'*') => {
+                i += 2;
+                while i + 1 < c.len() && !(c[i] == '*' && c[i + 1] == '/') {
+                    i += 1;
+                }
+                i += 1;
+            }
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ch if ch.is_alphabetic() || ch == '_' => {
+                let start = i;
+                while i + 1 < c.len() && (c[i + 1].is_alphanumeric() || matches!(c[i + 1], '_' | '$' | '#')) {
+                    i += 1;
+                }
+                if depth == 0 {
+                    words.push(c[start..=i].iter().collect::<String>().to_uppercase());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    words
+}
+
+/// Pagina con OFFSET/FETCH con bind variable. Di norma si accoda alla query
+/// così com'è: avvolgerla in una subquery fallirebbe con ORA-00918 quando due
+/// tabelle in join hanno colonne con lo stesso nome. Se la query ha già un
+/// suo FETCH/OFFSET o un FOR UPDATE, l'unica via è avvolgerla.
+/// L'a-capo prima della clausola serve se la query finisce con un commento `-- ...`.
 fn paginate(sql: &str) -> String {
-    format!("SELECT * FROM (\n{sql}\n) OFFSET :1 ROWS FETCH NEXT :2 ROWS ONLY")
+    let words = top_level_words(sql);
+    let own_limit = words.iter().any(|w| matches!(w.as_str(), "FETCH" | "OFFSET" | "FOR"));
+    if own_limit {
+        format!("SELECT * FROM (\n{sql}\n) OFFSET :1 ROWS FETCH NEXT :2 ROWS ONLY")
+    } else {
+        format!("{sql}\nOFFSET :1 ROWS FETCH NEXT :2 ROWS ONLY")
+    }
+}
+
+/// `2025-06-04T12:10:44.000000000` -> `2025-06-04 12:10:44.000`: millisecondi
+/// sempre, altre cifre solo se significative.
+fn format_timestamp(s: &str) -> String {
+    let s = s.replacen('T', " ", 1);
+    let Some((head, frac)) = s.split_once('.') else {
+        return s;
+    };
+    let (digits, suffix) = match frac.find(|c: char| !c.is_ascii_digit()) {
+        Some(i) => frac.split_at(i),
+        None => (frac, ""),
+    };
+    let trimmed = digits.trim_end_matches('0');
+    let keep = &digits[..trimmed.len().max(3).min(digits.len())];
+    format!("{head}.{keep}{suffix}")
 }
 
 impl OracleConnection {
     pub fn connect(config: &ConnectionConfig) -> Result<Box<dyn DbConnection>, DbError> {
         let connect_string = format!("{}:{}/{}", config.host, config.port, config.service_name);
 
-        let conn = oracledb::Config::default()
-            .set_credentials(&config.username, &config.password)
-            .set_connect_string(&connect_string)
-            .and_then(oracledb::connect)
-            .map_err(|e| DbError::Connection(e.to_string()))?;
+        // Il driver è una beta: un panic durante l'handshake non deve chiudere l'app.
+        let conn = std::panic::catch_unwind(|| {
+            oracledb::Config::default()
+                .set_credentials(&config.username, &config.password)
+                .set_connect_string(&connect_string)
+                .and_then(oracledb::connect)
+        })
+        .map_err(|_| DbError::Connection("errore interno del driver durante la connessione".into()))?
+        .map_err(|e| DbError::Connection(e.to_string()))?;
 
+        let conn_interrupt = conn
+            .interrupt_handle()
+            .ok()
+            .flatten()
+            .map(std::sync::Arc::new);
         Ok(Box::new(OracleConnection {
             inner: conn,
             poisoned: false,
+            autocommit: true,
+            interrupt: conn_interrupt,
         }))
     }
 
@@ -103,7 +188,7 @@ impl OracleConnection {
                 CellValue::Number(n.to_string())
             }),
             Kind::Timestamp => cell(row.get::<Option<oracledb::OracleTimestamp>>(i), |t| {
-                CellValue::Text(t.to_string())
+                CellValue::Text(format_timestamp(&t.to_string()))
             }),
             Kind::Float32 => cell(row.get::<Option<f32>>(i), |v| {
                 CellValue::Number(v.to_string())
@@ -138,6 +223,11 @@ impl OracleConnection {
             .iter()
             .map(|c| c.name().to_string())
             .collect();
+        let col_types: Vec<String> = cursor
+            .columns()
+            .iter()
+            .map(|c| c.data_type().to_string())
+            .collect();
         let kinds: Vec<Kind> = cursor
             .columns()
             .iter()
@@ -165,6 +255,37 @@ impl OracleConnection {
             columns,
             rows,
             has_more,
+            message: None,
+            col_types,
+            ..Default::default()
+        })
+    }
+
+    /// DML, DDL e PL/SQL: nessuna paginazione. Auto-commit per default, come
+    /// DBeaver: ogni connessione del pool deve vedere subito le modifiche.
+    fn run_statement(&mut self, sql: &str) -> Result<QueryResult, DbError> {
+        let affected = self
+            .inner
+            .execute(sql, &[])
+            .map_err(|e| DbError::Query(e.to_string()))?
+            .rows_affected();
+        if self.autocommit {
+            self.inner
+                .commit()
+                .map_err(|e| DbError::Query(e.to_string()))?;
+        }
+
+        let word = sql_split::first_word(sql);
+        let message = match word.as_str() {
+            "INSERT" | "UPDATE" | "DELETE" | "MERGE" => format!("{affected} righe interessate"),
+            _ => "Istruzione eseguita".to_string(),
+        };
+        Ok(QueryResult {
+            columns: vec![],
+            rows: vec![],
+            has_more: false,
+            message: Some(message),
+            ..Default::default()
         })
     }
 }
@@ -176,32 +297,78 @@ impl DbConnection for OracleConnection {
         offset: usize,
         page_size: usize,
     ) -> Result<QueryResult, DbError> {
-        let body = sql.trim().trim_end_matches(';').trim_end();
+        let trimmed = sql.trim();
+        // Nei blocchi PL/SQL il `;` finale va tenuto.
+        let body = if sql_split::is_plsql(trimmed) {
+            trimmed
+        } else {
+            trimmed.trim_end_matches(';').trim_end()
+        };
 
-        // Errore "nostro": la connessione non c'entra, non va avvelenata.
-        if !is_select(body) {
-            return Err(DbError::Query(
-                "Per ora sono supportate solo query SELECT / WITH \
-                 (la paginazione non è applicabile a DML, DDL o PL/SQL)"
-                    .into(),
-            ));
-        }
-
-        let result = self.run(&paginate(body), offset, page_size);
-        if result.is_err() {
-            self.poisoned = true;
+        let result = if is_select(body) {
+            self.run(&paginate(body), offset, page_size)
+        } else {
+            self.run_statement(body)
+        };
+        // In transazione manuale un errore SQL non deve buttare la connessione:
+        // si perderebbe il lavoro non ancora confermato.
+        if let Err(e) = &result {
+            if e.to_string().contains("ORA-01013") {
+                // Annullata dall'utente: il server ha già annullato l'istruzione.
+                // Il rollback è per sicurezza (es. commit interrotto a metà).
+                if self.autocommit {
+                    let _ = self.inner.rollback();
+                }
+            } else if self.autocommit {
+                self.poisoned = true;
+            }
         }
         result
     }
 
+    fn interrupter(&self) -> Option<super::Interrupter> {
+        let handle = std::sync::Arc::clone(self.interrupt.as_ref()?);
+        Some(std::sync::Arc::new(move |force| {
+            if force {
+                handle.kill()
+            } else {
+                handle.interrupt()
+            }
+        }))
+    }
+
+    fn set_autocommit(&mut self, on: bool) {
+        self.autocommit = on;
+    }
+
+    fn commit(&mut self) -> Result<(), DbError> {
+        self.inner
+            .commit()
+            .map_err(|e| DbError::Query(e.to_string()))
+    }
+
+    fn rollback(&mut self) -> Result<(), DbError> {
+        self.inner
+            .rollback()
+            .map_err(|e| DbError::Query(e.to_string()))
+    }
+
+    // Una connessione in transazione manuale non torna nel pool: chiuderla
+    // annulla ciò che non è stato confermato.
     fn is_alive(&mut self) -> bool {
-        !self.poisoned
+        !self.poisoned && self.autocommit
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formato_timestamp() {
+        assert_eq!(format_timestamp("2025-06-04T12:10:44.000000000"), "2025-06-04 12:10:44.000");
+        assert_eq!(format_timestamp("2025-06-04T12:10:44.123456000"), "2025-06-04 12:10:44.123456");
+    }
 
     #[test]
     fn classificazione_tipi() {
@@ -239,7 +406,23 @@ mod tests {
     #[test]
     fn la_paginazione_regge_un_commento_finale() {
         let q = paginate("SELECT 1 FROM dual -- fine");
-        assert!(q.contains("-- fine\n)"), "la ')' deve stare su una riga nuova: {q}");
+        assert!(q.contains("-- fine\nOFFSET"), "la clausola deve stare su una riga nuova: {q}");
         assert!(q.ends_with("OFFSET :1 ROWS FETCH NEXT :2 ROWS ONLY"));
+    }
+
+    #[test]
+    fn senza_subquery_per_non_duplicare_le_colonne() {
+        let q = paginate("SELECT a.*, b.* FROM a JOIN b ON a.id = b.id ORDER BY a.id");
+        assert!(q.starts_with("SELECT a.*, b.*"));
+        assert!(!q.contains("SELECT * FROM ("));
+    }
+
+    #[test]
+    fn con_fetch_proprio_si_avvolge() {
+        let q = paginate("SELECT * FROM t FETCH FIRST 5 ROWS ONLY");
+        assert!(q.starts_with("SELECT * FROM (\n"));
+        // FETCH dentro una subquery o una stringa non conta
+        let q = paginate("SELECT 'fetch' FROM (SELECT 1 FROM dual OFFSET 1 ROWS)");
+        assert!(!q.starts_with("SELECT * FROM (\n"));
     }
 }

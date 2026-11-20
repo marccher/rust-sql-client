@@ -20,7 +20,7 @@ impl fmt::Display for CellValue {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct QueryResult {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<CellValue>>,
@@ -28,6 +28,14 @@ pub struct QueryResult {
     /// (abilita "Carica altre"). Esatto, non una stima: il driver chiede
     /// una riga in più del necessario proprio per saperlo.
     pub has_more: bool,
+    /// Esito di un'istruzione che non restituisce righe (DML, DDL, PL/SQL).
+    pub message: Option<String>,
+    /// Tipo Oracle di ogni colonna (vuoto se non noto).
+    pub col_types: Vec<String>,
+    /// ROWID di ogni riga, presente solo se il risultato è modificabile.
+    pub rowids: Vec<String>,
+    /// Tabella sorgente se il risultato è modificabile.
+    pub source_table: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +55,11 @@ impl fmt::Display for DbError {
 
 impl std::error::Error for DbError {}
 
+/// Interrompe dall'esterno la chiamata in corso su una connessione.
+/// Con `true` chiude la connessione (ultima risorsa), altrimenti chiede al
+/// server di annullare l'istruzione.
+pub type Interrupter = std::sync::Arc<dyn Fn(bool) + Send + Sync>;
+
 /// Contratto che ogni database (Oracle oggi, altri domani) deve rispettare.
 /// Sincrono/bloccante: va chiamato sempre da un thread di lavoro, mai dalla UI.
 pub trait DbConnection: Send {
@@ -59,6 +72,23 @@ pub trait DbConnection: Send {
         offset: usize,
         page_size: usize,
     ) -> Result<QueryResult, DbError>;
+
+    /// Se supportato, permette di interrompere la query in corso da un altro
+    /// thread; la connessione diventa inutilizzabile.
+    fn interrupter(&self) -> Option<Interrupter> {
+        None
+    }
+
+    /// Con `false` le modifiche restano in transazione fino a commit/rollback.
+    fn set_autocommit(&mut self, _on: bool) {}
+
+    fn commit(&mut self) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> Result<(), DbError> {
+        Ok(())
+    }
 
     /// false = la connessione non va riusata (dopo un errore, per esempio):
     /// il pool la scarta invece di rimetterla in circolo.

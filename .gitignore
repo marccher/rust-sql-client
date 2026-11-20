@@ -1,6 +1,8 @@
 # Build
 /target
 
+/vendor/oracledb/target
+
 # Credenziali ORA_*
 .env
 
