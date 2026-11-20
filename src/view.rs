@@ -177,6 +177,7 @@ pub fn render_results_table(
     selected: Option<usize>,
     open_cell: &mut Option<(usize, usize)>,
     mut edit: Option<GridEdit>,
+    mut sort: Option<&mut Option<(usize, bool)>>,
 ) -> (bool, Option<usize>, bool) {
     use egui_extras::{Column, TableBuilder};
 
@@ -238,6 +239,50 @@ pub fn render_results_table(
                     for (c, col) in result.columns.iter().enumerate() {
                         header.col(|ui| {
                             header_cell(ui, &pal);
+                            // Icona di ordinamento a destra; il nome si tronca prima di lei.
+                            if let Some(sort) = sort.as_deref_mut() {
+                                let rect = ui.max_rect();
+                                let icon_rect = egui::Rect::from_min_max(
+                                    egui::pos2(rect.right() - 22.0, rect.top()),
+                                    rect.right_bottom(),
+                                );
+                                // Triangoli disegnati: i glifi ▲▼ non sono nel font.
+                                let (up, down) = match *sort {
+                                    Some((sc, true)) if sc == c => (true, false),
+                                    Some((sc, false)) if sc == c => (false, true),
+                                    _ => (false, false),
+                                };
+                                let on = pal.header_text;
+                                let off = pal.header_text.gamma_multiply(0.35);
+                                let resp = ui
+                                    .interact(icon_rect, ui.id().with(("sort", c)), egui::Sense::click())
+                                    .on_hover_text("Ordina (asc → desc → nessuno)")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let ctr = icon_rect.center();
+                                let tri = |dy: f32, dir: f32, color: egui::Color32| {
+                                    let tip = ctr + egui::vec2(0.0, dy + 3.0 * dir);
+                                    let base = ctr.y + dy - 2.0 * dir;
+                                    ui.painter().add(egui::Shape::convex_polygon(
+                                        vec![
+                                            tip,
+                                            egui::pos2(ctr.x - 4.0, base),
+                                            egui::pos2(ctr.x + 4.0, base),
+                                        ],
+                                        color,
+                                        egui::Stroke::NONE,
+                                    ));
+                                };
+                                tri(-3.0, -1.0, if up { on } else { off });
+                                tri(3.0, 1.0, if down { on } else { off });
+                                if resp.clicked() {
+                                    *sort = match *sort {
+                                        Some((sc, true)) if sc == c => Some((c, false)),
+                                        Some((sc, false)) if sc == c => None,
+                                        _ => Some((c, true)),
+                                    };
+                                }
+                                ui.set_max_width(rect.width() - 22.0);
+                            }
                             ui.add_space(6.0);
                             ui.add(
                                 egui::Label::new(

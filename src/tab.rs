@@ -112,6 +112,8 @@ pub struct QueryTab {
     pub selection: Option<(usize, usize)>,
     pub find: FindState,
     pub selected_row: Option<usize>,
+    /// Ordinamento della griglia: (colonna, crescente).
+    pub sort: Option<(usize, bool)>,
     pub view: ResultView,
     /// Finestra con il valore completo di una cella (CLOB, testi lunghi).
     pub viewer: Option<ValueViewer>,
@@ -162,6 +164,7 @@ impl QueryTab {
             selection: None,
             find: FindState::default(),
             selected_row: None,
+            sort: None,
             view: ResultView::Grid,
             viewer: None,
             status: QueryStatus::Idle,
