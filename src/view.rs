@@ -224,6 +224,7 @@ pub fn render_results_table(
             }
             let mut builder = builder
                 .resizable(true)
+                .min_scrolled_height(0.0)
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                 .column(Column::exact(num_w));
 
@@ -556,6 +557,7 @@ pub fn render_record(
     TableBuilder::new(ui)
         .sense(egui::Sense::click())
         .resizable(true)
+        .min_scrolled_height(0.0)
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
         .column(Column::initial(220.0).at_least(80.0).clip(true))
         .column(Column::remainder().at_least(120.0).clip(true))
