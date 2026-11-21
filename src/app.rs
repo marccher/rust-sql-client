@@ -279,8 +279,9 @@ impl SqlClientApp {
         let offset = match sql {
             None => tab.result.as_ref().map_or(0, |r| r.rows.len()),
             Some(sql) => {
-                tab.executed_sql = sql;
-                tab.result = None;
+                let old_sql = std::mem::replace(&mut tab.executed_sql, sql);
+                tab.prev = tab.result.take().map(|r| (r, old_sql));
+                tab.dml_msg = None;
                 tab.selected_row = None;
                 tab.edits = Edits::default();
                 tab.editing = None;
@@ -343,7 +344,7 @@ impl SqlClientApp {
                 with_tx_conn(&slot, &pool, |conn| {
                     let page = exec(conn)?;
                     if page.message.is_some() {
-                        dirty.store(true, Ordering::Relaxed);
+                        dirty.fetch_add(1, Ordering::Relaxed);
                     }
                     Ok(page)
                 })
@@ -360,7 +361,7 @@ impl SqlClientApp {
                 && matches!(&outcome, Err(e) if !e.contains("ORA-01013") && !e.contains("interrotta"));
             if forced && manual {
                 *slot.lock().unwrap() = None;
-                dirty.store(false, Ordering::Relaxed);
+                dirty.store(0, Ordering::Relaxed);
             }
             let outcome = if was_cancelled && outcome.is_err() {
                 Err(if forced && manual {
@@ -414,10 +415,10 @@ impl SqlClientApp {
         };
         interrupt(false);
         // Se il server non risponde all'interruzione (es. istruzione che non
-        // legge il socket) dopo qualche secondo si chiude la connessione.
+        // legge il socket) dopo 1 secondo si chiude la connessione.
         let slot = Arc::clone(&tab.cancel);
         std::thread::spawn(move || {
-            for _ in 0..30 {
+            for _ in 0..10 {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 match slot.lock().unwrap().as_ref() {
                     Some(cur) if Arc::ptr_eq(cur, &interrupt) => {}
@@ -456,6 +457,9 @@ impl SqlClientApp {
         let manual = tab.manual_tx;
         let slot = Arc::clone(&tab.tx_conn);
         let dirty = Arc::clone(&tab.dirty);
+        let cancel = Arc::clone(&tab.cancel);
+        let cancelled = Arc::clone(&tab.cancelled);
+        cancelled.store(false, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         tab.save_pending = Some(rx);
         tab.status = QueryStatus::Running;
@@ -463,6 +467,8 @@ impl SqlClientApp {
 
         std::thread::spawn(move || {
             let run_all = |conn: &mut dyn DbConnection| -> Result<(), DbError> {
+                // Rende interrompibile anche il salvataggio (es. riga bloccata da un lock).
+                *cancel.lock().unwrap() = conn.interrupter();
                 for s in &stmts {
                     let r = conn.execute_query(s, 0, 1)?;
                     let affected = r
@@ -485,7 +491,7 @@ impl SqlClientApp {
                     conn.execute_query("SAVEPOINT edit_save", 0, 1)?;
                     match run_all(conn) {
                         Ok(()) => {
-                            dirty.store(true, Ordering::Relaxed);
+                            dirty.fetch_add(stmts.len(), Ordering::Relaxed);
                             Ok(())
                         }
                         Err(e) => {
@@ -502,10 +508,21 @@ impl SqlClientApp {
                         let _ = conn.rollback();
                     }
                     conn.set_autocommit(true);
+                    // Dopo un'interruzione forzata la connessione è chiusa: la prova la fa scartare dal pool.
+                    if cancelled.load(Ordering::Relaxed) {
+                        let _ = conn.execute_query("SELECT 1 FROM DUAL", 0, 1);
+                    }
                     r
                 })
             };
-            let _ = tx.send(res.map_err(|e| e.to_string()));
+            *cancel.lock().unwrap() = None;
+            let forced = cancelled.load(Ordering::Relaxed)
+                && matches!(&res, Err(e) if !e.to_string().contains("ORA-01013"));
+            if forced && manual {
+                *slot.lock().unwrap() = None;
+                dirty.store(0, Ordering::Relaxed);
+            }
+            let _ = tx.send(res.map(|()| true).map_err(|e| e.to_string()));
             ctx.request_repaint();
         });
     }
@@ -577,26 +594,17 @@ impl SqlClientApp {
         let slot = Arc::clone(&tab.tx_conn);
         let dirty = Arc::clone(&tab.dirty);
         let (tx, rx) = mpsc::channel();
-        tab.pending = Some(rx);
+        // Come il salvataggio, ma senza rieseguire la query (potrebbe essere un DML).
+        tab.save_pending = Some(rx);
         tab.status = QueryStatus::Running;
-        tab.result = None;
-        tab.selected_row = None;
         let ctx = ctx.clone();
 
         std::thread::spawn(move || {
-            let start = Instant::now();
             let outcome = with_tx_conn(&slot, &pool, |conn| {
                 if commit { conn.commit() } else { conn.rollback() }?;
-                dirty.store(false, Ordering::Relaxed);
-                Ok(QueryResult {
-                    columns: vec![],
-                    rows: vec![],
-                    has_more: false,
-                    message: Some(if commit { "Commit eseguito" } else { "Rollback eseguito" }.into()),
-                    ..Default::default()
-                })
+                dirty.store(0, Ordering::Relaxed);
+                Ok(false)
             })
-            .map(|page| (page, start.elapsed().as_millis()))
             .map_err(|e| e.to_string());
             let _ = tx.send(outcome);
             ctx.request_repaint();
@@ -739,9 +747,9 @@ impl SqlClientApp {
                 if let Some(res) = res {
                     tab.save_pending = None;
                     match res {
-                        Ok(()) => {
+                        Ok(rerun) => {
                             tab.status = QueryStatus::Idle;
-                            tab.rerun = true;
+                            tab.rerun = rerun;
                         }
                         Err(e) => tab.status = QueryStatus::Error(e),
                     }
@@ -770,13 +778,21 @@ impl SqlClientApp {
                     {
                         schema.clear();
                     }
-                    match &mut tab.result {
+                    let prev = tab.prev.take();
+                    tab.dml_msg = None;
+                    match (&mut tab.result, prev) {
+                        // DML: la griglia precedente resta, col suo messaggio nello stato.
+                        (None, Some((result, sql))) if page.message.is_some() => {
+                            tab.result = Some(result);
+                            tab.executed_sql = sql;
+                            tab.dml_msg = page.message;
+                        }
                         // "Carica altre": accoda alle righe già mostrate.
-                        Some(existing) => {
+                        (Some(existing), _) => {
                             existing.rows.extend(page.rows);
                             existing.has_more = page.has_more;
                         }
-                        None => tab.result = Some(page),
+                        (None, _) => tab.result = Some(page),
                     }
                 }
                 Err(e) => tab.status = QueryStatus::Error(e),
@@ -930,7 +946,7 @@ fn status_label(ui: &mut egui::Ui, tab: &QueryTab, has_more: bool) {
         QueryStatus::Success { elapsed_ms } => {
             let shown = tab.result.as_ref().map_or(0, |r| r.rows.len());
             let plus = if has_more { "+" } else { "" };
-            let detail = match tab.result.as_ref().and_then(|r| r.message.as_ref()) {
+            let detail = match tab.dml_msg.as_ref().or(tab.result.as_ref().and_then(|r| r.message.as_ref())) {
                 Some(m) => m.clone(),
                 None => format!("{shown}{plus} righe"),
             };
@@ -1167,6 +1183,7 @@ impl eframe::App for SqlClientApp {
         // closure `self.tabs` è già preso in prestito dalla UI.
         let mut select: Option<usize> = None;
         let mut close: Option<usize> = None;
+        let mut moved: Option<(usize, usize)> = None;
         let mut add_tab = false;
         let mut toggle_theme = false;
         let mut nav_actions: Vec<NavAction> = Vec::new();
@@ -1214,6 +1231,9 @@ impl eframe::App for SqlClientApp {
                             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
+                                    let mut rects = Vec::new();
+                                    let mut dropped = None;
+                                    let mut dragging = None;
                                     for (i, label) in labels.iter().enumerate() {
                                       // tab e × formano un'unica coppia, senza spazio in mezzo
                                       ui.horizontal(|ui| {
@@ -1222,7 +1242,14 @@ impl eframe::App for SqlClientApp {
                                         if let Some(c) = tab_colors[i] {
                                             btn = btn.fill(if i == active { c } else { c.gamma_multiply(0.5) });
                                         }
-                                        let r = ui.add(btn);
+                                        let r = ui.add(btn.sense(egui::Sense::click_and_drag()));
+                                        rects.push(r.rect);
+                                        if r.drag_stopped() {
+                                            dropped = Some(i);
+                                        }
+                                        if r.dragged() {
+                                            dragging = Some(i);
+                                        }
                                         if r.clicked() {
                                             select = Some(i);
                                             r.request_focus();
@@ -1259,6 +1286,35 @@ impl eframe::App for SqlClientApp {
                                         }
                                       });
                                     }
+                                    // Trascinando un tab sopra un altro lo si sposta in quella posizione.
+                                    let pointer = ui.input(|i| i.pointer.interact_pos());
+                                    if let (Some(from), Some(p)) = (dragging.or(dropped), pointer) {
+                                        let to = rects.iter().position(|r| p.x < r.right()).unwrap_or(rects.len() - 1);
+                                        if dropped.is_some() {
+                                            if to != from {
+                                                moved = Some((from, to));
+                                            }
+                                        } else {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                            if to != from {
+                                                // Barra di inserimento nel punto in cui finirà il tab.
+                                                let x = if to > from { rects[to].right() } else { rects[to].left() };
+                                                ui.painter().vline(
+                                                    x,
+                                                    rects[to].y_range(),
+                                                    egui::Stroke::new(3.0, ui.visuals().hyperlink_color),
+                                                );
+                                            }
+                                            let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("tab_ghost"));
+                                            ui.ctx().layer_painter(layer).text(
+                                                p + egui::vec2(12.0, 14.0),
+                                                egui::Align2::LEFT_TOP,
+                                                format!("⇄ {}", labels[from]),
+                                                egui::FontId::proportional(13.0),
+                                                ui.visuals().strong_text_color(),
+                                            );
+                                        }
+                                    }
                                 });
                             });
                     });
@@ -1285,7 +1341,20 @@ impl eframe::App for SqlClientApp {
             self.dark = !self.dark;
             apply_theme(&ctx, self.dark);
         }
-        if let Some(i) = select {
+        if let Some((from, to)) = moved {
+            let tab = self.tabs.remove(from);
+            self.tabs.insert(to, tab);
+            let a = self.active_tab;
+            self.active_tab = if a == from {
+                to
+            } else if from < a && a <= to {
+                a - 1
+            } else if to <= a && a < from {
+                a + 1
+            } else {
+                a
+            };
+        } else if let Some(i) = select {
             self.active_tab = i;
         }
         if let Some(i) = close {
@@ -1302,6 +1371,14 @@ impl eframe::App for SqlClientApp {
         egui::CentralPanel::default().show(ui, |ui| {
             let tab = &mut self.tabs[tab_idx];
             let running = matches!(tab.status, QueryStatus::Running);
+            // Inizio dell'esecuzione in corso, per il cronometro del bottone Interrompi.
+            let start_id = egui::Id::new(("run_start", tab.id));
+            let started = if running {
+                ui.data_mut(|d| d.get_temp_mut_or_insert_with(start_id, || Some(Instant::now())).unwrap_or_else(Instant::now))
+            } else {
+                ui.data_mut(|d| d.remove_temp::<Option<Instant>>(start_id));
+                Instant::now()
+            };
             let has_more = tab.result.as_ref().is_some_and(|r| r.has_more);
 
             match tab.kind {
@@ -1344,8 +1421,7 @@ impl eframe::App for SqlClientApp {
 
                     ui.horizontal_wrapped(|ui| {
                         if running {
-                            if ui
-                                .add(stop_button())
+                            if stop_button(ui, started)
                                 .on_hover_text("Annulla l'istruzione in corso: il database la annulla per intero (rollback)")
                                 .clicked()
                             {
@@ -1373,7 +1449,8 @@ impl eframe::App for SqlClientApp {
                             tab.find.focus = true;
                         }
                         ui.separator();
-                        let dirty = tab.dirty.load(Ordering::Relaxed);
+                        let ops = tab.dirty.load(Ordering::Relaxed);
+                        let dirty = ops > 0;
                         let mut manual = tab.manual_tx;
                         if ui
                             .add_enabled(
@@ -1386,8 +1463,16 @@ impl eframe::App for SqlClientApp {
                             action = Some(Action::SetManualTx(manual));
                         }
                         if tab.manual_tx {
+                            let commit_btn = if dirty {
+                                egui::Button::new(
+                                    egui::RichText::new(format!("✔ {ops} Commit")).color(egui::Color32::BLACK).strong(),
+                                )
+                                .fill(egui::Color32::from_rgb(235, 170, 60))
+                            } else {
+                                egui::Button::new("✔ Commit")
+                            };
                             if ui
-                                .add_enabled(!running && dirty, egui::Button::new("✔ Commit"))
+                                .add_enabled(!running && dirty, commit_btn)
                                 .clicked()
                             {
                                 action = Some(Action::Commit);
@@ -1398,9 +1483,6 @@ impl eframe::App for SqlClientApp {
                                 .clicked()
                             {
                                 action = Some(Action::Rollback);
-                            }
-                            if dirty {
-                                ui.colored_label(egui::Color32::from_rgb(220, 150, 40), "⏺ modifiche non confermate");
                             }
                         }
                         status_label(ui, tab, has_more);
@@ -1457,14 +1539,12 @@ impl eframe::App for SqlClientApp {
                         tab.sql.replace_range(b0..b1, formatted.trim());
                     }
 
-                    // Senza risultati l'editor occupa tutto lo spazio; dopo la
-                    // prima esecuzione compare il pannello ridimensionabile con
-                    // la tabella sotto, che prende ciò che resta.
                     let has_output =
                         tab.result.is_some() || !matches!(tab.status, QueryStatus::Idle);
                     let panel_id = egui::Id::new(("editor_panel", tab.id));
+                    let frac = tab.editor_frac;
                     let conn_color = tab.conn.and_then(|c| self.store.get(c)).and_then(|c| c.egui_color());
-                    let mut editor_ui = |ui: &mut egui::Ui| {
+                    let editor_ui = |ui: &mut egui::Ui| {
                             let row_h = ui
                             .fonts_mut(|f| f.row_height(&egui::FontId::monospace(FONT_SIZE)));
                         let popup_open =
@@ -1522,15 +1602,34 @@ impl eframe::App for SqlClientApp {
                             );
                         }
                     };
+                    // Editor e risultati si dividono lo spazio in proporzione
+                    // (default 2/3 - 1/3), così restano flessibili al ridimensionamento.
+                    // L'editor sta sempre nello stesso contenitore: lo scroll non si perde.
+                    let full = ui.available_rect_before_wrap();
+                    const MIN_PART: f32 = 60.0;
+                    const HANDLE: f32 = 6.0;
+                    let top_h = (full.height() * frac)
+                        .clamp(MIN_PART, (full.height() - MIN_PART).max(MIN_PART));
+                    let top_rect = egui::Rect::from_min_size(full.min, egui::vec2(full.width(), top_h));
+                    ui.scope_builder(egui::UiBuilder::new().id_salt(panel_id).max_rect(top_rect), editor_ui);
+                    let handle = egui::Rect::from_min_size(
+                        egui::pos2(full.min.x, full.min.y + top_h),
+                        egui::vec2(full.width(), HANDLE),
+                    );
                     if has_output {
-                        egui::Panel::top(panel_id)
-                            .resizable(true)
-                            .default_size(220.0)
-                            .min_size(60.0)
-                            .frame(egui::Frame::NONE)
-                            .show(ui, editor_ui);
-                    } else {
-                        editor_ui(ui);
+                        let resp = ui
+                            .interact(handle, panel_id.with("split"), egui::Sense::drag())
+                            .on_hover_cursor(egui::CursorIcon::ResizeVertical);
+                        if resp.dragged() && full.height() > 0.0 {
+                            tab.editor_frac =
+                                ((top_h + resp.drag_delta().y) / full.height()).clamp(0.1, 0.9);
+                        }
+                        let y = handle.center().y;
+                        ui.painter().hline(
+                            full.x_range(),
+                            y,
+                            ui.visuals().widgets.noninteractive.bg_stroke,
+                        );
                     }
 
                     if run {
@@ -1546,7 +1645,10 @@ impl eframe::App for SqlClientApp {
                         }
                     }
                     if has_output {
-                        show_results(ui, tab, &mut action);
+                        let rest = egui::Rect::from_min_max(egui::pos2(full.min.x, handle.max.y), full.max);
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(rest), |ui| {
+                            show_results(ui, tab, &mut action);
+                        });
                     }
                 }
                 TabKind::Object(_) => {
@@ -1569,7 +1671,7 @@ impl eframe::App for SqlClientApp {
                             ui.label("Sorgente");
                         }
                         if running {
-                            if ui.add(stop_button()).clicked() {
+                            if stop_button(ui, started).clicked() {
                                 action = Some(Action::Cancel);
                             }
                         } else if ui.button("⟳ Ricarica").clicked() {
@@ -1777,13 +1879,23 @@ fn full_ddl_result(
     })
 }
 
-/// Esegue `f` sulla connessione dedicata del tab, aprendola (in modalità
-/// manuale) al primo uso.
-fn stop_button() -> egui::Button<'static> {
-    egui::Button::new(egui::RichText::new("⏹ Interrompi").color(egui::Color32::WHITE).strong())
-        .fill(egui::Color32::from_rgb(200, 40, 40))
+/// Bottone Interrompi con il tempo trascorso dall'inizio dell'esecuzione.
+fn stop_button(ui: &mut egui::Ui, started: Instant) -> egui::Response {
+    let secs = started.elapsed().as_secs();
+    let time = if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+    } else {
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    };
+    ui.ctx().request_repaint_after(Duration::from_millis(500));
+    ui.add(
+        egui::Button::new(egui::RichText::new(format!("⏹ Interrompi {time}")).color(egui::Color32::WHITE).strong())
+            .fill(egui::Color32::from_rgb(200, 40, 40)),
+    )
 }
 
+/// Esegue `f` sulla connessione dedicata del tab, aprendola (in modalità
+/// manuale) al primo uso.
 fn with_tx_conn<T>(
     slot: &TxConn,
     pool: &Arc<ConnectionPool>,

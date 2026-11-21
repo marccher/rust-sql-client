@@ -2,7 +2,7 @@ use crate::db::{Interrupter, QueryResult};
 use crate::edit::{EditCell, Edits};
 use std::collections::HashMap;
 use crate::db::pool::PooledConnection;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
@@ -122,14 +122,21 @@ pub struct QueryTab {
     pub pending: Option<Receiver<WorkerOutcome>>,
     /// Transazione manuale: niente auto-commit, bottoni Commit/Rollback.
     pub manual_tx: bool,
+    /// Quota dell'altezza data all'editor (il resto va ai risultati).
+    pub editor_frac: f32,
+    /// Risultato e query precedenti, rimessi al loro posto se l'esecuzione è un DML.
+    pub prev: Option<(QueryResult, String)>,
+    /// Esito dell'ultimo DML eseguito sopra la griglia mantenuta.
+    pub dml_msg: Option<String>,
     pub tx_conn: TxConn,
-    /// Ci sono modifiche non confermate.
-    pub dirty: Arc<AtomicBool>,
+    /// Numero di operazioni non ancora confermate (0 = nessuna).
+    pub dirty: Arc<AtomicUsize>,
     /// Modifiche in sospeso sul risultato (se modificabile).
     pub edits: Edits,
     pub editing: Option<EditCell>,
     pub sel_cell: Option<(usize, usize)>,
-    pub save_pending: Option<Receiver<Result<(), String>>>,
+    /// Ok(true) = dopo l'operazione va rieseguita la query.
+    pub save_pending: Option<Receiver<Result<bool, String>>>,
     /// Rilancia l'ultima query al prossimo frame (dopo un salvataggio).
     pub rerun: bool,
     /// Interruzione della query in corso (impostata dal thread di lavoro).
@@ -171,8 +178,11 @@ impl QueryTab {
             result: None,
             pending: None,
             manual_tx: false,
+            editor_frac: 2.0 / 3.0,
+            prev: None,
+            dml_msg: None,
             tx_conn: Arc::new(Mutex::new(None)),
-            dirty: Arc::new(AtomicBool::new(false)),
+            dirty: Arc::new(AtomicUsize::new(0)),
             edits: Edits::default(),
             editing: None,
             sel_cell: None,
