@@ -10,6 +10,7 @@ use crate::navigator::{self, NavAction, NavState};
 use crate::object_sql;
 use crate::schema::Schema;
 use crate::schema_edit;
+use crate::snippets::{self, Snippets};
 use crate::sql_split;
 use crate::workspace::{SavedTab, Workspace};
 use crate::tab::{
@@ -65,6 +66,8 @@ pub struct SqlClientApp {
     session_errors: HashMap<u64, String>,
     nav: NavState,
     dialog: ConnDialog,
+    snippets: Snippets,
+    snippet_dialog: Option<snippets::Dialog>,
     syntax: Syntax,
     dark: bool,
     completion: Option<Popup>,
@@ -120,12 +123,17 @@ impl SqlClientApp {
             next_tab_id,
             nav: NavState {
                 selected_conn: first,
+                query_closed: ws.nav_query_closed,
+                conn_closed: ws.nav_conn_closed,
+                split: (ws.nav_split > 0.0).then_some(ws.nav_split),
                 ..Default::default()
             },
             store,
             sessions: HashMap::new(),
             session_errors: HashMap::new(),
             dialog,
+            snippets: Snippets::load(),
+            snippet_dialog: None,
             syntax,
             dark,
             completion: None,
@@ -219,6 +227,9 @@ impl SqlClientApp {
         let mut ws = Workspace {
             dark: self.dark,
             zoom: ctx.zoom_factor(),
+            nav_query_closed: self.nav.query_closed,
+            nav_conn_closed: self.nav.conn_closed,
+            nav_split: self.nav.split.unwrap_or(0.0),
             ..Default::default()
         };
         for (i, tab) in self.tabs.iter().enumerate() {
@@ -826,6 +837,19 @@ impl SqlClientApp {
                     }
                 }
                 NavAction::NewEditor(id, sql) => self.new_tab(Some(id), sql),
+                NavAction::InsertSql(sql) => match self.tabs.get_mut(self.active_tab) {
+                    Some(tab) if matches!(tab.kind, TabKind::Query) => {
+                        let at = byte_of(&tab.sql, tab.cursor);
+                        tab.sql.insert_str(at, &sql);
+                        tab.cursor += sql.chars().count();
+                    }
+                    _ => self.new_tab(None, Some(sql)),
+                },
+                NavAction::SnippetDialog(target) => {
+                    self.snippet_dialog = Some(snippets::Dialog::open(&self.snippets, target));
+                }
+                NavAction::SnippetDelete(path, query) => self.snippets.delete(&path, query),
+                NavAction::SnippetMove(from, idx, to) => self.snippets.move_query(&from, idx, &to),
                 NavAction::OpenObject {
                     conn,
                     object_type,
@@ -937,7 +961,7 @@ fn tab_label(tab: &QueryTab) -> String {
 fn status_label(ui: &mut egui::Ui, tab: &QueryTab, has_more: bool) {
     match &tab.status {
         QueryStatus::Idle => {
-            ui.label("Pronto");
+            ui.label("");
         }
         QueryStatus::Running => {
             ui.spinner();
@@ -1184,7 +1208,6 @@ impl eframe::App for SqlClientApp {
         let mut select: Option<usize> = None;
         let mut close: Option<usize> = None;
         let mut moved: Option<(usize, usize)> = None;
-        let mut add_tab = false;
         let mut toggle_theme = false;
         let mut nav_actions: Vec<NavAction> = Vec::new();
 
@@ -1209,9 +1232,6 @@ impl eframe::App for SqlClientApp {
                     if ui.button(label).clicked() {
                         toggle_theme = true;
                     }
-                    if ui.button("Connessioni…").clicked() {
-                        nav_actions.push(NavAction::NewConnection);
-                    }
                     ui.menu_button("⏷", |ui| {
                         for (i, label) in labels.iter().enumerate() {
                             if ui.selectable_label(i == active, label).clicked() {
@@ -1222,9 +1242,6 @@ impl eframe::App for SqlClientApp {
                     })
                     .response
                     .on_hover_text("Elenco dei tab");
-                    if ui.button("+").clicked() {
-                        add_tab = true;
-                    }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         egui::ScrollArea::horizontal()
                             .id_salt("tab_strip")
@@ -1309,7 +1326,7 @@ impl eframe::App for SqlClientApp {
                                             ui.ctx().layer_painter(layer).text(
                                                 p + egui::vec2(12.0, 14.0),
                                                 egui::Align2::LEFT_TOP,
-                                                format!("⇄ {}", labels[from]),
+                                                labels[from].clone(),
                                                 egui::FontId::proportional(13.0),
                                                 ui.visuals().strong_text_color(),
                                             );
@@ -1330,6 +1347,7 @@ impl eframe::App for SqlClientApp {
                 navigator::show(
                     ui,
                     &self.store,
+                    &self.snippets,
                     &self.sessions,
                     &self.session_errors,
                     &mut self.nav,
@@ -1359,9 +1377,6 @@ impl eframe::App for SqlClientApp {
         }
         if let Some(i) = close {
             self.close_tab(i);
-        }
-        if add_tab {
-            self.new_tab(None, None);
         }
 
         let tab_idx = self.active_tab.min(self.tabs.len() - 1);
@@ -1535,6 +1550,16 @@ impl eframe::App for SqlClientApp {
                     if do_format {
                         let (a, b) = tab.selection.unwrap_or((0, tab.sql.chars().count()));
                         let (b0, b1) = (byte_of(&tab.sql, a), byte_of(&tab.sql, b));
+                        // Salva il testo attuale come punto di undo, altrimenti
+                        // il formato dell'intero testo non è annullabile.
+                        let id = egui::Id::new(format!("editor_{}", tab.id));
+                        if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
+                            let mut undoer = st.undoer();
+                            let cursor = egui::text_selection::CCursorRange::one(egui::text::CCursor::new(tab.cursor));
+                            undoer.add_undo(&(cursor, tab.sql.clone()));
+                            st.set_undoer(undoer);
+                            st.store(ui.ctx(), id);
+                        }
                         let formatted = editor_tools::format_sql(&tab.sql[b0..b1]);
                         tab.sql.replace_range(b0..b1, formatted.trim());
                     }
@@ -1843,6 +1868,11 @@ impl eframe::App for SqlClientApp {
             None => {}
         }
 
+        if let Some(d) = &mut self.snippet_dialog
+            && d.show(&ctx, &mut self.snippets)
+        {
+            self.snippet_dialog = None;
+        }
         let events = self.dialog.show(&ctx, &mut self.store);
         self.apply_dialog_events(events);
         self.apply_nav_actions(&ctx, nav_actions);
