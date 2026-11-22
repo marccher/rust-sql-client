@@ -11,6 +11,7 @@ mod editor_tools;
 mod export;
 mod navigator;
 mod object_sql;
+mod snippets;
 mod sql_split;
 mod tab;
 mod view;

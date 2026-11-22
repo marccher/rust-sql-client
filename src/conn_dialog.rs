@@ -149,12 +149,17 @@ impl ConnDialog {
                 used_colors.push(rgb);
             }
         }
-        egui::Window::new("Connessioni")
-            .open(&mut open)
-            .default_size([640.0, 340.0])
-            .resizable(true)
-            .collapsible(false)
-            .show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::new("connections_dialog")).show(ctx, |ui| {
+                ui.set_width(640.0);
+                ui.horizontal(|ui| {
+                    ui.heading("Connessioni");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Chiudi").clicked() {
+                            open = false;
+                        }
+                    });
+                });
+                ui.separator();
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(170.0);
@@ -172,7 +177,7 @@ impl ConnDialog {
                                     }
                                 }
                             });
-                        if ui.button("＋ Nuova").clicked() {
+                        if ui.button("+ Nuova").clicked() {
                             select = Some(None);
                         }
                     });
@@ -254,6 +259,9 @@ impl ConnDialog {
                     });
                 });
             });
+        if modal.should_close() {
+            open = false;
+        }
         self.open = open;
 
         if let Some(sel) = select {

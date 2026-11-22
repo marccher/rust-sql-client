@@ -17,6 +17,13 @@ pub struct Workspace {
     /// Zoom dell'interfaccia (Cmd/Ctrl + e -); 0 = non salvato.
     #[serde(default)]
     pub zoom: f32,
+    /// Layout del navigatore: sezioni chiuse e quota della sezione Query (0 = default).
+    #[serde(default)]
+    pub nav_query_closed: bool,
+    #[serde(default)]
+    pub nav_conn_closed: bool,
+    #[serde(default)]
+    pub nav_split: f32,
 }
 
 fn path() -> Option<PathBuf> {
