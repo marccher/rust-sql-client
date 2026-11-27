@@ -322,9 +322,11 @@ impl SqlClientApp {
         let manual = tab.manual_tx;
         let slot = Arc::clone(&tab.tx_conn);
         let dirty = Arc::clone(&tab.dirty);
+        // Flag nuovi a ogni esecuzione: un thread abbandonato non interferisce con la successiva.
+        tab.cancel = Arc::default();
+        tab.cancelled = Arc::default();
         let cancel = Arc::clone(&tab.cancel);
         let cancelled = Arc::clone(&tab.cancelled);
-        cancelled.store(false, Ordering::Relaxed);
 
         std::thread::spawn(move || {
             let start = Instant::now();
@@ -419,9 +421,15 @@ impl SqlClientApp {
 
     /// Chiede al database di annullare l'istruzione in corso (ORA-01013).
     fn cancel_query(&mut self, tab_idx: usize) {
-        let tab = &self.tabs[tab_idx];
-        tab.cancelled.store(true, Ordering::Relaxed);
-        let Some(interrupt) = tab.cancel.lock().unwrap().clone() else {
+        let tab = &mut self.tabs[tab_idx];
+        let already = tab.cancelled.swap(true, Ordering::Relaxed);
+        let interrupt = tab.cancel.lock().unwrap().clone();
+        // Connessione/pool ancora in attesa, oppure secondo click dopo un'interruzione
+        // senza risposta (rete lenta): si abbandona il thread e si libera la UI.
+        let Some(interrupt) = interrupt.filter(|_| !already) else {
+            tab.pending = None;
+            tab.save_pending = None;
+            tab.status = QueryStatus::Error("Query interrotta: il server non ha risposto".to_string());
             return;
         };
         interrupt(false);
@@ -468,9 +476,11 @@ impl SqlClientApp {
         let manual = tab.manual_tx;
         let slot = Arc::clone(&tab.tx_conn);
         let dirty = Arc::clone(&tab.dirty);
+        // Flag nuovi a ogni esecuzione: un thread abbandonato non interferisce con la successiva.
+        tab.cancel = Arc::default();
+        tab.cancelled = Arc::default();
         let cancel = Arc::clone(&tab.cancel);
         let cancelled = Arc::clone(&tab.cancelled);
-        cancelled.store(false, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         tab.save_pending = Some(rx);
         tab.status = QueryStatus::Running;

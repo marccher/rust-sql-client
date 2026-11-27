@@ -152,7 +152,7 @@ impl Dialog {
         let mut close = false;
         let mut save = false;
         egui::Modal::new(egui::Id::new("snippet_dialog")).show(ctx, |ui| {
-                ui.set_width(520.0);
+                ui.set_width((ctx.content_rect().width() * 0.8).min(1100.0));
                 ui.heading(title);
                 ui.label(if is_query { "Titolo" } else { "Nome" });
                 ui.add(egui::TextEdit::singleline(&mut self.snippet.title).desired_width(f32::INFINITY));
@@ -160,12 +160,20 @@ impl Dialog {
                     ui.label("Descrizione");
                     ui.add(egui::TextEdit::singleline(&mut self.snippet.description).desired_width(f32::INFINITY));
                     ui.label("SQL");
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.snippet.sql)
-                            .code_editor()
-                            .desired_rows(10)
-                            .desired_width(f32::INFINITY),
-                    );
+                    let mut no_wrap = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
+                        let font = egui::TextStyle::Monospace.resolve(ui.style());
+                        let color = ui.visuals().text_color();
+                        ui.fonts_mut(|f| f.layout(text.as_str().to_owned(), font, color, f32::INFINITY))
+                    };
+                    egui::ScrollArea::both().max_height(360.0).show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.snippet.sql)
+                                .code_editor()
+                                .layouter(&mut no_wrap)
+                                .desired_rows(10)
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
                 }
                 let valid = !self.snippet.title.trim().is_empty() && (!is_query || !self.snippet.sql.trim().is_empty());
                 ui.horizontal(|ui| {

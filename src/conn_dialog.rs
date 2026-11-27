@@ -140,6 +140,7 @@ impl ConnDialog {
         let mut save = false;
         let mut delete = false;
         let mut test = false;
+        let mut cancel_test = false;
         let mut select: Option<Option<u64>> = None;
         let mut used_colors: Vec<[u8; 3]> = Vec::new();
         for c in store.connections.iter().filter(|c| Some(c.id) != self.draft.id) {
@@ -149,7 +150,7 @@ impl ConnDialog {
                 used_colors.push(rgb);
             }
         }
-        let modal = egui::Modal::new(egui::Id::new("connections_dialog")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::new("connections_dialog")).show(ctx, |ui| {
                 ui.set_width(640.0);
                 ui.horizontal(|ui| {
                     ui.heading("Connessioni");
@@ -195,25 +196,6 @@ impl ConnDialog {
                             field(ui, "Porta", &mut d.port);
                             field(ui, "Service name", &mut d.service);
                             field(ui, "Utente", &mut d.user);
-                            ui.label("Colore");
-                            ui.horizontal(|ui| {
-                                let mut on = d.color.is_some();
-                                if ui.checkbox(&mut on, "").changed() {
-                                    d.color = on.then_some([215, 128, 134]);
-                                }
-                                if let Some(rgb) = d.color.as_mut() {
-                                    ui.color_edit_button_srgb(rgb);
-                                }
-                                // Scelta rapida tra i colori già usati da altre connessioni.
-                                for rgb in &used_colors {
-                                    let [r, g, b] = *rgb;
-                                    let swatch = egui::Button::new("").fill(egui::Color32::from_rgb(r, g, b)).min_size(egui::vec2(18.0, 18.0));
-                                    if ui.add(swatch).on_hover_text("Usa questo colore").clicked() {
-                                        d.color = Some(*rgb);
-                                    }
-                                }
-                            });
-                            ui.end_row();
                             ui.label("Password");
                             let hint = if d.id.is_some() { "(invariata)" } else { "" };
                             ui.horizontal(|ui| {
@@ -226,13 +208,36 @@ impl ConnDialog {
                                 ui.toggle_value(&mut d.show_password, "👁");
                             });
                             ui.end_row();
+                            ui.label("Colore");
+                            ui.horizontal(|ui| {
+                                let mut on = d.color.is_some();
+                                if ui.checkbox(&mut on, "").changed() {
+                                    d.color = on.then_some([215, 128, 134]);
+                                }
+                                if let Some(rgb) = d.color.as_mut() {
+                                    ui.color_edit_button_srgb(rgb);
+                                    // Scelta rapida tra i colori già usati da altre connessioni.
+                                    for used in &used_colors {
+                                        let [r, g, b] = *used;
+                                        let swatch = egui::Button::new("").fill(egui::Color32::from_rgb(r, g, b)).min_size(egui::vec2(18.0, 18.0));
+                                        if ui.add(swatch).on_hover_text("Usa questo colore").clicked() {
+                                            *rgb = *used;
+                                        }
+                                    }
+                                }
+                            });
+                            ui.end_row();
                         });
                         ui.add_space(6.0);
                         ui.weak("La password è salvata cifrata nella cartella di configurazione dell'utente.");
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             let testing = self.test_rx.is_some();
-                            if ui.add_enabled(!testing, egui::Button::new("Test connessione")).clicked() {
+                            if testing {
+                                if ui.button("Annulla test").clicked() {
+                                    cancel_test = true;
+                                }
+                            } else if ui.button("Test connessione").clicked() {
                                 test = true;
                             }
                             if ui.button("Salva").clicked() {
@@ -259,10 +264,11 @@ impl ConnDialog {
                     });
                 });
             });
-        if modal.should_close() {
-            open = false;
-        }
         self.open = open;
+        // Scartare il receiver abbandona il test in corso: l'esito del thread viene ignorato.
+        if cancel_test || !open {
+            self.test_rx = None;
+        }
 
         if let Some(sel) = select {
             self.message = None;

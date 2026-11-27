@@ -436,10 +436,16 @@ fn folder_content(ui: &mut egui::Ui, folder: &Folder, path: &mut Vec<usize>, fil
                 .add(egui::Button::selectable(false, format!("• {}", q.title)).sense(egui::Sense::click_and_drag()))
                 .on_hover_ui(|ui| {
                     if !q.description.is_empty() {
-                        ui.label(&q.description);
+                        ui.label(egui::RichText::new(&q.description).strong());
                     }
                     let preview: String = q.sql.lines().take(12).collect::<Vec<_>>().join("\n");
-                    ui.label(egui::RichText::new(preview).monospace().small());
+                    egui::Frame::new()
+                        .fill(ui.visuals().extreme_bg_color)
+                        .corner_radius(4.0)
+                        .inner_margin(8.0)
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new(preview).monospace().size(11.0).color(ui.visuals().strong_text_color()));
+                        });
                     ui.weak("Doppio click: inserisci nell'editor");
                 });
             if r.drag_started() {
