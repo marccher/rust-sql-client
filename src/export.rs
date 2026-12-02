@@ -39,7 +39,7 @@ pub struct Job {
 
 /// Campo CSV (RFC 4180): apici solo se servono.
 fn csv_field(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) || s.starts_with(' ') || s.ends_with(' ') {
+    if s.contains([',', ';', '"', '\n', '\r']) || s.starts_with(' ') || s.ends_with(' ') {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_string()
@@ -244,7 +244,7 @@ mod tests {
 
     #[test]
     fn csv_row() {
-        let l = csv_line(["x".to_string(), String::new(), csv_field("a,b")].into_iter());
-        assert_eq!(l, "x,,\"a,b\"\r\n");
+        let l = csv_line(["x".to_string(), String::new(), csv_field("a;b")].into_iter());
+        assert_eq!(l, "x;;\"a;b\"\r\n");
     }
 }

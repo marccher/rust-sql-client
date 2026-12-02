@@ -50,6 +50,8 @@ struct State {
     columns: HashMap<String, Load<Vec<Column>>>,
     /// Oggetti per tipo (TABLE, VIEW, FUNCTION...) per il navigatore.
     objects: HashMap<String, Load<Vec<String>>>,
+    /// Righe per tabella secondo le statistiche (USER_TABLES.NUM_ROWS).
+    row_counts: Load<HashMap<String, i64>>,
 }
 
 /// Metadati del database caricati in background alla prima richiesta e tenuti
@@ -98,6 +100,9 @@ impl Schema {
         st.owners.retain(|_, v| !v.is_failed());
         st.columns.retain(|_, v| !v.is_failed());
         st.objects.retain(|_, v| !v.is_failed());
+        if st.row_counts.is_failed() {
+            st.row_counts = Load::NotLoaded;
+        }
     }
 
     fn spawn(
@@ -176,6 +181,28 @@ impl Schema {
                 st.objects.insert(key, v);
             },
         );
+        Loaded::Loading
+    }
+
+    /// Numero di righe delle tabelle dello schema corrente, dalle statistiche del database.
+    pub fn row_counts(&self, ctx: &egui::Context) -> Loaded<HashMap<String, i64>> {
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(v) = st.row_counts.view() {
+                return v;
+            }
+            st.row_counts = Load::Loading;
+        }
+        self.spawn(ctx, "SELECT table_name, num_rows FROM user_tables".into(), |st, res| {
+            st.row_counts = match res {
+                Ok(rows) => Load::Ready(Arc::new(
+                    rows.into_iter()
+                        .filter_map(|r| Some((r.first()?.clone(), r.get(1)?.trim().parse().ok()?)))
+                        .collect(),
+                )),
+                Err(e) => Load::Failed(e),
+            };
+        });
         Loaded::Loading
     }
 

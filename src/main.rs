@@ -14,6 +14,7 @@ mod object_sql;
 mod snippets;
 mod sql_split;
 mod tab;
+mod tree;
 mod view;
 mod workspace;
 

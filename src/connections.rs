@@ -1,5 +1,7 @@
 use crate::db::ConnectionConfig;
 use serde::{Deserialize, Serialize};
+use crate::tree::{Dragged, Folder};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 #[allow(dead_code)]
@@ -39,6 +41,12 @@ impl SavedConnection {
 pub struct Store {
     pub next_id: u64,
     pub connections: Vec<SavedConnection>,
+    /// Organizzazione in cartelle (per id di connessione).
+    #[serde(default)]
+    pub root: Folder<u64>,
+    /// Stati precedenti agli spostamenti, per annullarli.
+    #[serde(skip)]
+    pub undo: Vec<Folder<u64>>,
 }
 
 fn store_path() -> Option<PathBuf> {
@@ -49,6 +57,12 @@ impl Store {
     /// Prima esecuzione (file assente): importa le variabili ORA_* se ci sono,
     /// così chi usava il .env non perde la connessione.
     pub fn load() -> Self {
+        let mut store = Self::read();
+        store.sync();
+        store
+    }
+
+    fn read() -> Self {
         let path = store_path();
         if let Some(p) = &path
             && let Ok(text) = std::fs::read_to_string(p)
@@ -58,7 +72,7 @@ impl Store {
         }
         let mut store = Store {
             next_id: 1,
-            connections: vec![],
+            ..Default::default()
         };
         if path.is_some_and(|p| !p.exists()) {
             store.import_env();
@@ -114,11 +128,58 @@ impl Store {
             Some(existing) => *existing = conn,
             None => self.connections.push(conn),
         }
+        self.sync();
     }
 
     pub fn remove(&mut self, id: u64) {
         self.connections.retain(|c| c.id != id);
         let _ = delete_password(id);
+        self.sync();
+    }
+
+    /// Allinea l'albero alle connessioni (le nuove vanno in radice, le rimosse spariscono)
+    /// e lo ordina in modo crescente.
+    fn sync(&mut self) {
+        fn prune(f: &mut Folder<u64>, ids: &HashSet<u64>, seen: &mut HashSet<u64>) {
+            f.items.retain(|i| ids.contains(i) && seen.insert(*i));
+            for s in &mut f.folders {
+                prune(s, ids, seen);
+            }
+        }
+        let ids: HashSet<u64> = self.connections.iter().map(|c| c.id).collect();
+        let mut seen = HashSet::new();
+        prune(&mut self.root, &ids, &mut seen);
+        let orphans: Vec<u64> = ids.difference(&seen).copied().collect();
+        self.root.items.extend(orphans);
+        let names: HashMap<u64, String> = self.connections.iter().map(|c| (c.id, c.name.clone())).collect();
+        self.root.sort(&|id| names.get(id).cloned().unwrap_or_default());
+    }
+
+    /// Modifica le cartelle (nuova, rinomina, elimina: le connessioni contenute tornano in radice).
+    pub fn edit_folders(&mut self, f: impl FnOnce(&mut Folder<u64>)) {
+        f(&mut self.root);
+        self.undo.clear();
+        self.sync();
+        let _ = self.save();
+    }
+
+    /// Sposta connessioni o una cartella in un'altra cartella.
+    pub fn move_to(&mut self, what: &Dragged, to: &[usize]) {
+        let before = self.root.clone();
+        let moved = self.root.apply(what, to);
+        if moved {
+            self.undo.push(before);
+            self.sync();
+            let _ = self.save();
+        }
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(root) = self.undo.pop() {
+            self.root = root;
+            self.sync();
+            let _ = self.save();
+        }
     }
 }
 
