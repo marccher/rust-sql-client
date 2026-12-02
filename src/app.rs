@@ -6,7 +6,8 @@ use crate::db::oracle::OracleConnection;
 use crate::db::pool::ConnectionPool;
 use crate::edit::{self, Edits};
 use crate::db::{DbConnection, DbError, QueryResult};
-use crate::navigator::{self, NavAction, NavState};
+use crate::navigator::{self, FolderDlg, Kind, NavAction, NavState};
+use crate::tree::Folder;
 use crate::object_sql;
 use crate::schema::Schema;
 use crate::schema_edit;
@@ -823,6 +824,19 @@ impl SqlClientApp {
 
     fn apply_nav_actions(&mut self, ctx: &egui::Context, actions: Vec<NavAction>) {
         for a in actions {
+            // Le modifiche agli alberi cambiano gli indici: la selezione non vale più.
+            if matches!(
+                a,
+                NavAction::Move(..)
+                    | NavAction::Undo(_)
+                    | NavAction::SnippetDelete(..)
+                    | NavAction::ConnFolderNew(..)
+                    | NavAction::ConnFolderRename(..)
+                    | NavAction::ConnFolderDelete(_)
+            ) {
+                self.nav.sel_query.clear();
+                self.nav.sel_conn.clear();
+            }
             match a {
                 NavAction::Select(id) => self.nav.selected_conn = Some(id),
                 NavAction::Connect(id) => {
@@ -859,7 +873,28 @@ impl SqlClientApp {
                     self.snippet_dialog = Some(snippets::Dialog::open(&self.snippets, target));
                 }
                 NavAction::SnippetDelete(path, query) => self.snippets.delete(&path, query),
-                NavAction::SnippetMove(from, idx, to) => self.snippets.move_query(&from, idx, &to),
+                NavAction::Move(Kind::Query, what, to) => self.snippets.move_to(&what, &to),
+                NavAction::Move(Kind::Conn, what, to) => self.store.move_to(&what, &to),
+                NavAction::Undo(Kind::Query) => self.snippets.undo(),
+                NavAction::Undo(Kind::Conn) => self.store.undo(),
+                NavAction::ConnFolderDialog(d) => {
+                    let name = match &d {
+                        FolderDlg::Rename(p) => self.store.root.at(p).map(|f| f.name.clone()).unwrap_or_default(),
+                        FolderDlg::New(_) => String::new(),
+                    };
+                    self.nav.folder_dialog = Some((d, name));
+                }
+                NavAction::ConnFolderNew(path, name) => self.store.edit_folders(|r| {
+                    if let Some(f) = r.at_mut(&path) {
+                        f.folders.push(Folder { name, ..Default::default() });
+                    }
+                }),
+                NavAction::ConnFolderRename(path, name) => self.store.edit_folders(|r| {
+                    if let Some(f) = r.at_mut(&path) {
+                        f.name = name;
+                    }
+                }),
+                NavAction::ConnFolderDelete(path) => self.store.edit_folders(|r| r.remove_folder(&path)),
                 NavAction::OpenObject {
                     conn,
                     object_type,
@@ -873,6 +908,7 @@ impl SqlClientApp {
         for e in events {
             match e {
                 DialogEvent::Saved(id) => {
+                    self.nav.sel_conn.clear();
                     // Parametri cambiati: la vecchia sessione non vale più.
                     self.drop_session(id);
                     self.nav.selected_conn.get_or_insert(id);
@@ -881,6 +917,7 @@ impl SqlClientApp {
                     }
                 }
                 DialogEvent::Deleted(id) => {
+                    self.nav.sel_conn.clear();
                     self.drop_session(id);
                     if self.nav.selected_conn == Some(id) {
                         self.nav.selected_conn = None;
@@ -1017,7 +1054,7 @@ fn error_spans(ctx: &egui::Context, tab: &QueryTab, schema: Option<&Schema>) -> 
 }
 
 fn underline_spans(ui: &egui::Ui, output: &egui::text_edit::TextEditOutput, spans: &[(usize, usize)]) {
-    let painter = ui.painter().with_clip_rect(output.response.rect.intersect(ui.clip_rect()));
+    let painter = ui.painter().with_clip_rect(output.response.rect.intersect(ui.max_rect()).intersect(ui.clip_rect()));
     let stroke = egui::Stroke::new(1.5, palette(ui).error);
     for &(from, to) in spans {
         let a = output.galley.pos_from_cursor(egui::text::CCursor::new(from));
@@ -1028,6 +1065,32 @@ fn underline_spans(ui: &egui::Ui, output: &egui::text_edit::TextEditOutput, span
         let y = output.galley_pos.y + a.bottom();
         let (x0, x1) = (output.galley_pos.x + a.left(), output.galley_pos.x + b.left());
         painter.line_segment([egui::pos2(x0, y), egui::pos2(x1, y)], stroke);
+    }
+}
+
+/// Evidenzia le occorrenze della ricerca; quella selezionata ha un colore diverso.
+fn highlight_matches(
+    ui: &egui::Ui,
+    output: &egui::text_edit::TextEditOutput,
+    matches: &[(usize, usize)],
+    selection: Option<(usize, usize)>,
+) {
+    let clip = output.response.rect.intersect(ui.max_rect()).intersect(ui.clip_rect());
+    let painter = ui.painter().with_clip_rect(clip);
+    let other = egui::Color32::from_rgba_unmultiplied(255, 220, 0, 80);
+    let current = egui::Color32::from_rgba_unmultiplied(255, 120, 0, 170);
+    for &(from, to) in matches {
+        let a = output.galley.pos_from_cursor(egui::text::CCursor::new(from));
+        let b = output.galley.pos_from_cursor(egui::text::CCursor::new(to));
+        if (a.bottom() - b.bottom()).abs() > 1.0 {
+            continue;
+        }
+        let rect = egui::Rect::from_min_max(egui::pos2(a.left(), a.top()), egui::pos2(b.left(), a.bottom()))
+            .translate(output.galley_pos.to_vec2());
+        if rect.intersects(clip) {
+            let color = if selection == Some((from, to)) { current } else { other };
+            painter.rect_filled(rect, 2.0, color);
+        }
     }
 }
 
@@ -1515,6 +1578,11 @@ impl eframe::App for SqlClientApp {
 
                     ui.separator();
 
+                    let matches = if tab.find.open {
+                        editor_tools::find_all(&tab.sql, &tab.find.text, tab.find.match_case)
+                    } else {
+                        Vec::new()
+                    };
                     if tab.find.open {
                         ui.horizontal(|ui| {
                             ui.label("Cerca:");
@@ -1539,8 +1607,16 @@ impl eframe::App for SqlClientApp {
                             }
                             ui.checkbox(&mut tab.find.match_case, "Aa")
                                 .on_hover_text("Distingui maiuscole/minuscole");
-                            if tab.find.not_found && !tab.find.text.is_empty() {
-                                ui.colored_label(palette(ui).error, "Nessun risultato");
+                            if matches.is_empty() {
+                                if !tab.find.text.is_empty() {
+                                    ui.colored_label(palette(ui).error, "Nessun risultato");
+                                }
+                            } else {
+                                let current = matches.iter().position(|&m| Some(m) == tab.selection);
+                                ui.label(match current {
+                                    Some(i) => format!("{} di {}", i + 1, matches.len()),
+                                    None => format!("{} risultati", matches.len()),
+                                });
                             }
                             if ui.button("✖").clicked() {
                                 tab.find.open = false;
@@ -1589,6 +1665,10 @@ impl eframe::App for SqlClientApp {
                             Some(c) => egui::Stroke::new(4.0, c),
                             None => egui::Stroke::NONE,
                         };
+                        let dx = std::mem::take(&mut tab.find.reveal_dx);
+                        if dx != 0.0 {
+                            ui.scroll_with_delta(egui::vec2(-dx, 0.0));
+                        }
                         let (output, _) = egui::Frame::new()
                             .stroke(stroke)
                             .inner_margin(0.0)
@@ -1606,6 +1686,7 @@ impl eframe::App for SqlClientApp {
                             .inner;
                         let schema = tab.conn.and_then(|c| self.sessions.get(&c));
                         underline_spans(ui, &output, &error_spans(ui.ctx(), tab, schema));
+                        highlight_matches(ui, &output, &matches, tab.selection);
                         if let Some((a, b)) = tab.find.jump.take() {
                             let id = output.response.id;
                             if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
@@ -1618,6 +1699,10 @@ impl eframe::App for SqlClientApp {
                             ui.ctx().memory_mut(|m| m.request_focus(id));
                             tab.cursor = b;
                             tab.selection = Some((a, b));
+                            // Scroll orizzontale: la ScrollArea interna dell'editor non
+                            // accetta target da fuori, ma consuma `scroll_delta` (al frame dopo).
+                            let x = output.galley_pos.x + output.galley.pos_from_cursor(egui::text::CCursor::new(b)).left();
+                            tab.find.reveal_dx = x - ui.max_rect().center().x;
                             ui.ctx().request_repaint();
                         } else if let Some(range) = output.cursor_range {
                             let a: usize = range.primary.index.into();
@@ -1882,6 +1967,7 @@ impl eframe::App for SqlClientApp {
             && d.show(&ctx, &mut self.snippets)
         {
             self.snippet_dialog = None;
+            self.nav.sel_query.clear();
         }
         let events = self.dialog.show(&ctx, &mut self.store);
         self.apply_dialog_events(events);

@@ -207,4 +207,6 @@ pub struct FindState {
     /// Selezione da applicare all'editor al prossimo frame (indici in caratteri).
     pub jump: Option<(usize, usize)>,
     pub not_found: bool,
+    /// Scroll orizzontale (px) da applicare all'editor al prossimo frame.
+    pub reveal_dx: f32,
 }

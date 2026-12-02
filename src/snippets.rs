@@ -9,30 +9,14 @@ pub struct Snippet {
     pub sql: String,
 }
 
-/// Cartella del repertorio: le cartelle fanno da categoria e possono annidarsi.
-#[derive(Serialize, Deserialize, Clone, Default)]
-pub struct Folder {
-    pub name: String,
-    #[serde(default)]
-    pub folders: Vec<Folder>,
-    #[serde(default)]
-    pub queries: Vec<Snippet>,
-}
-
-impl Folder {
-    /// Cartella a cui si arriva scendendo per indici di sottocartella.
-    pub fn at(&self, path: &[usize]) -> Option<&Folder> {
-        path.iter().try_fold(self, |f, &i| f.folders.get(i))
-    }
-
-    fn at_mut(&mut self, path: &[usize]) -> Option<&mut Folder> {
-        path.iter().try_fold(self, |f, &i| f.folders.get_mut(i))
-    }
-}
+use crate::tree::Dragged;
+pub type Folder = crate::tree::Folder<Snippet>;
 
 /// Repertorio globale di query, salvato in `snippets.json`.
 pub struct Snippets {
     pub root: Folder,
+    /// Stati precedenti agli spostamenti, per annullarli.
+    pub undo: Vec<Folder>,
 }
 
 fn path() -> Option<PathBuf> {
@@ -45,9 +29,9 @@ impl Snippets {
         let root = path()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|t| serde_json::from_str(&t).ok());
-        Self {
-            root: root.unwrap_or_else(defaults),
-        }
+        let mut root = root.unwrap_or_else(defaults);
+        root.sort(&sort_key);
+        Self { root, undo: vec![] }
     }
 
     fn save(&self) {
@@ -61,49 +45,45 @@ impl Snippets {
         }
     }
 
-    fn edit(&mut self, f: impl FnOnce(&mut Self)) {
-        f(self);
+    fn commit(&mut self) {
+        self.root.sort(&sort_key);
         self.save();
     }
 
-    /// Sposta una query in un'altra cartella (in fondo).
-    pub fn move_query(&mut self, from: &[usize], idx: usize, to: &[usize]) {
-        if from == to {
-            return;
+    fn edit(&mut self, f: impl FnOnce(&mut Self)) {
+        f(self);
+        self.undo.clear();
+        self.commit();
+    }
+
+    /// Sposta query o una cartella in un'altra cartella.
+    pub fn move_to(&mut self, what: &Dragged, to: &[usize]) {
+        let before = self.root.clone();
+        let moved = self.root.apply(what, to);
+        if moved {
+            self.undo.push(before);
+            self.commit();
         }
-        self.edit(|s| {
-            let Some(q) = s.root.at_mut(from).filter(|f| idx < f.queries.len()).map(|f| f.queries.remove(idx)) else {
-                return;
-            };
-            match s.root.at_mut(to) {
-                Some(f) => f.queries.push(q),
-                None => {
-                    if let Some(f) = s.root.at_mut(from) {
-                        f.queries.insert(idx, q);
-                    }
-                }
-            }
-        });
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(root) = self.undo.pop() {
+            self.root = root;
+            self.commit();
+        }
     }
 
     /// Elimina una query (`Some(idx)`) o l'intera cartella indicata da `path`.
     pub fn delete(&mut self, path: &[usize], query: Option<usize>) {
-        self.edit(|s| match (query, path.split_last()) {
-            (Some(i), _) => {
+        self.edit(|s| match query {
+            Some(i) => {
                 if let Some(f) = s.root.at_mut(path)
-                    && i < f.queries.len()
+                    && i < f.items.len()
                 {
-                    f.queries.remove(i);
+                    f.items.remove(i);
                 }
             }
-            (None, Some((&i, parent))) => {
-                if let Some(f) = s.root.at_mut(parent)
-                    && i < f.folders.len()
-                {
-                    f.folders.remove(i);
-                }
-            }
-            (None, None) => {}
+            None => s.root.remove_folder(path),
         });
     }
 }
@@ -132,7 +112,7 @@ impl Dialog {
             Target::EditQuery(p, i) => snippets
                 .root
                 .at(p)
-                .and_then(|f| f.queries.get(*i))
+                .and_then(|f| f.items.get(*i))
                 .cloned()
                 .unwrap_or_default(),
             _ => Snippet::default(),
@@ -200,11 +180,11 @@ impl Dialog {
                 }
                 Target::NewQuery(p) => {
                     if let Some(f) = sn.root.at_mut(&p) {
-                        f.queries.push(s);
+                        f.items.push(s);
                     }
                 }
                 Target::EditQuery(p, i) => {
-                    if let Some(q) = sn.root.at_mut(&p).and_then(|f| f.queries.get_mut(i)) {
+                    if let Some(q) = sn.root.at_mut(&p).and_then(|f| f.items.get_mut(i)) {
                         *q = s;
                     }
                 }
@@ -213,6 +193,10 @@ impl Dialog {
         }
         close
     }
+}
+
+fn sort_key(q: &Snippet) -> String {
+    q.title.clone()
 }
 
 fn q(title: &str, description: &str, sql: &str) -> Snippet {
@@ -227,7 +211,7 @@ fn folder(name: &str, queries: Vec<Snippet>) -> Folder {
     Folder {
         name: name.into(),
         folders: vec![],
-        queries,
+        items: queries,
     }
 }
 
@@ -235,7 +219,7 @@ fn folder(name: &str, queries: Vec<Snippet>) -> Folder {
 fn defaults() -> Folder {
     let admin = Folder {
         name: "Admin".into(),
-        queries: vec![],
+        items: vec![],
         folders: vec![
             folder(
                 "Tablespace",
@@ -300,6 +284,6 @@ fn defaults() -> Folder {
     Folder {
         name: "Query".into(),
         folders: vec![admin],
-        queries: vec![],
+        items: vec![],
     }
 }
