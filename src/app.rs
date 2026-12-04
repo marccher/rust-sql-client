@@ -1477,6 +1477,7 @@ impl eframe::App for SqlClientApp {
                     let shortcut = ui
                         .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
                     let mut run = shortcut && !running;
+                    let mut explain = false;
                     let (open_find, find_next, find_prev, fmt_key) = ui.input_mut(|i| {
                         use egui::{Key, Modifiers};
                         let fmt = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::F);
@@ -1523,6 +1524,13 @@ impl eframe::App for SqlClientApp {
                             .clicked()
                         {
                             run = true;
+                        }
+                        if ui
+                            .add_enabled(!running, egui::Button::new("Piano"))
+                            .on_hover_text("Mostra il piano di esecuzione dello statement sotto il cursore o la selezione")
+                            .clicked()
+                        {
+                            explain = true;
                         }
                         ui.separator();
                         if ui
@@ -1752,7 +1760,7 @@ impl eframe::App for SqlClientApp {
                         );
                     }
 
-                    if run {
+                    if run || explain {
                         let sql = match tab.selection {
                             Some((a, b)) => {
                                 let sel: String = tab.sql.chars().skip(a).take(b - a).collect();
@@ -1761,6 +1769,11 @@ impl eframe::App for SqlClientApp {
                             None => sql_split::statement_at(&tab.sql, tab.cursor),
                         };
                         if !sql.is_empty() {
+                            let sql = if explain {
+                                format!("EXPLAIN PLAN FOR {}", sql.trim().trim_end_matches(';'))
+                            } else {
+                                sql
+                            };
                             action = Some(Action::Run(sql));
                         }
                     }
