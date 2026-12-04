@@ -186,6 +186,14 @@ pub fn render_results_table(
     let mut double_clicked = false;
     let pal = palette(ui);
     use_table_font(ui);
+    // Il piano di esecuzione è testo impaginato con spazi: serve font a larghezza fissa.
+    if is_plan(result) {
+        for style in [egui::TextStyle::Body, egui::TextStyle::Small] {
+            if let Some(f) = ui.style_mut().text_styles.get_mut(&style) {
+                f.family = egui::FontFamily::Monospace;
+            }
+        }
+    }
     let n_rows = result.rows.len();
     let total = n_rows + edit.as_ref().map_or(0, |g| g.edits.inserted.len());
     // Larghezza della colonna "#" in base alle cifre dell'ultimo numero.
@@ -487,9 +495,14 @@ pub fn render_results_table(
     (near_end, clicked, double_clicked)
 }
 
+fn is_plan(result: &QueryResult) -> bool {
+    result.columns.len() == 1 && result.columns[0].eq_ignore_ascii_case("PLAN_TABLE_OUTPUT")
+}
+
 /// Larghezza di ogni colonna in base a intestazione e primi valori, così
 /// colonne strette (id, flag) e larghe (descrizioni) restano leggibili.
 fn column_widths(result: &QueryResult) -> Vec<f32> {
+    let plan = is_plan(result);
     (0..result.columns.len())
         .map(|c| {
             let mut n = result.columns[c].chars().count() + 6;
@@ -499,9 +512,10 @@ fn column_widths(result: &QueryResult) -> Vec<f32> {
                     Some(CellValue::Null) => 6,
                     None => 0,
                 };
-                n = n.max(len.min(60));
+                n = n.max(len.min(if plan { 200 } else { 60 }));
             }
-            (n as f32 * 7.5 + 18.0).clamp(70.0, 380.0)
+            let w = n as f32 * if plan { 8.0 } else { 7.5 } + 18.0;
+            w.clamp(70.0, if plan { 1600.0 } else { 380.0 })
         })
         .collect()
 }

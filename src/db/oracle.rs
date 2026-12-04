@@ -307,6 +307,15 @@ impl DbConnection for OracleConnection {
 
         let result = if is_select(body) {
             self.run(&paginate(body), offset, page_size)
+        } else if sql_split::first_word(body) == "EXPLAIN" {
+            // Il piano si legge con una seconda query, sulla stessa connessione.
+            self.run_statement(body).and_then(|_| {
+                self.run(
+                    &paginate("SELECT plan_table_output FROM TABLE(DBMS_XPLAN.DISPLAY())"),
+                    0,
+                    page_size,
+                )
+            })
         } else {
             self.run_statement(body)
         };
