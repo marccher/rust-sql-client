@@ -1,4 +1,5 @@
 use crate::sql_split;
+use super::sdo;
 use super::{CellValue, ConnectionConfig, DbConnection, DbError, QueryResult};
 
 pub struct OracleConnection {
@@ -22,6 +23,7 @@ enum Kind {
     Float32,
     Float64,
     Binary,
+    Geometry,
     Other,
 }
 
@@ -36,6 +38,8 @@ fn kind_of(type_name: &str) -> Kind {
         Kind::Number
     } else if t.starts_with("TIMESTAMP") || t.starts_with("DATE") {
         Kind::Timestamp
+    } else if t.contains("SDO_GEOMETRY") || t == "OBJECT" {
+        Kind::Geometry
     } else if t.contains("RAW") || t.contains("BLOB") {
         Kind::Binary
     } else if t.contains("CHAR") || t.contains("CLOB") || t.starts_with("LONG") || t.contains("ROWID")
@@ -44,6 +48,36 @@ fn kind_of(type_name: &str) -> Kind {
     } else {
         Kind::Other
     }
+}
+
+/// Legge un SDO_GEOMETRY e lo restituisce come WKT.
+fn geometry_wkt(g: &mut oracledb::DbObject) -> Option<String> {
+    let gtype = g.get::<Option<i64>>("SDO_GTYPE").ok()??;
+    let srid = g.get::<Option<i64>>("SDO_SRID").ok()?;
+    let point = g
+        .take::<Option<oracledb::DbObject>>("SDO_POINT")
+        .ok()?
+        .map(|p| {
+            ["X", "Y", "Z"]
+                .iter()
+                .filter_map(|a| p.get::<Option<f64>>(*a).ok().flatten())
+                .collect::<Vec<f64>>()
+        });
+    let elem_info: Vec<usize> = g
+        .take::<Option<oracledb::DbCollection>>("SDO_ELEM_INFO")
+        .ok()?
+        .map(Vec::try_from)
+        .transpose()
+        .ok()?
+        .unwrap_or_default();
+    let ordinates: Vec<f64> = g
+        .take::<Option<oracledb::DbCollection>>("SDO_ORDINATES")
+        .ok()?
+        .map(Vec::try_from)
+        .transpose()
+        .ok()?
+        .unwrap_or_default();
+    Some(sdo::to_wkt(usize::try_from(gtype).ok()?, srid, point, &elem_info, &ordinates))
 }
 
 /// Salta spazi e commenti iniziali (`-- ...` e `/* ... */`).
@@ -173,7 +207,7 @@ impl OracleConnection {
         }))
     }
 
-    fn read_cell(row: &oracledb::Row, i: usize, kind: Kind) -> CellValue {
+    fn read_cell(row: &mut oracledb::Row, i: usize, kind: Kind) -> CellValue {
         fn cell<T, E>(r: Result<Option<T>, E>, f: impl FnOnce(T) -> CellValue) -> CellValue {
             match r {
                 Ok(Some(v)) => f(v),
@@ -195,6 +229,14 @@ impl OracleConnection {
             }),
             Kind::Float64 => cell(row.get::<Option<f64>>(i), |v| {
                 CellValue::Number(v.to_string())
+            }),
+            Kind::Geometry => cell(row.take::<Option<oracledb::DbObject>>(i), |mut g| {
+                let name = g.object_type().name().to_string();
+                CellValue::Text(if name == "SDO_GEOMETRY" {
+                    geometry_wkt(&mut g).unwrap_or_else(|| "<non leggibile>".into())
+                } else {
+                    format!("<oggetto {name}>")
+                })
             }),
             Kind::Binary => cell(row.get::<Option<Vec<u8>>>(i), |b| {
                 CellValue::Text(format!("<{} byte>", b.len()))
@@ -238,12 +280,12 @@ impl OracleConnection {
         // Il cursore viene letto fino in fondo (al massimo page_size + 1
         // righe, per costruzione della query): mai abbandonato a metà.
         for row_result in cursor {
-            let row = row_result.map_err(|e| DbError::Query(e.to_string()))?;
+            let mut row = row_result.map_err(|e| DbError::Query(e.to_string()))?;
             rows.push(
                 kinds
                     .iter()
                     .enumerate()
-                    .map(|(i, k)| Self::read_cell(&row, i, *k))
+                    .map(|(i, k)| Self::read_cell(&mut row, i, *k))
                     .collect(),
             );
         }

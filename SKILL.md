@@ -9,7 +9,7 @@ Lingua dell'interfaccia e delle risposte: italiano.
 ```
 cargo build --release          # sempre release: la debug usa ~550 MB
 cargo run --release
-cargo test --release           # 39 test (sql_split, completion, credenziali, edit, schema_edit, timestamp, export)
+cargo test --release           # sql_split, completion, credenziali, edit, schema_edit, timestamp, export, tree, pool, sdo, editor_tools
 ```
 
 - Non testare mai contro DB reali senza che l'utente lo sappia: i login falliti possono bloccare l'account.
@@ -37,7 +37,7 @@ cargo test --release           # 39 test (sql_split, completion, credenziali, ed
 | `completion.rs` / `completion_ui.rs` | Analisi del contesto e popup di autocompletamento |
 | `object_sql.rs` | SQL per dati, colonne, vincoli, FK, riferimenti, trigger, indici, DDL/sorgente |
 | `sql_split.rs` | Separazione degli statement, rilevamento PL/SQL |
-| `db/` | Trait `DbConnection` (execute_query, set_autocommit, commit, rollback, interrupter), `QueryResult`, pool (`pool.rs`), driver Oracle (`oracle.rs`) |
+| `db/` | Trait `DbConnection` (execute_query, set_autocommit, commit, rollback, interrupter), `QueryResult`, pool (`pool.rs`), driver Oracle (`oracle.rs`), conversione SDO_GEOMETRY → WKT (`sdo.rs`) |
 | `vendor/oracledb/` | Copia locale e modificata del driver Oracle thin (vedi sotto) |
 
 ## Funzionalità implementate
@@ -181,4 +181,7 @@ Dipendenze aggiunte al vendor: `des`, `sha1`. La copia locale non riceve aggiorn
 - **Cartelle e drag & drop (Connessioni e Query)**: entrambi gli alberi usano `tree::Folder<T>` (`Store::root` di id connessione, `Snippets::root`) e lo stesso disegno in `navigator.rs` (`tree_content`/`tree_folder`, `Ops`). Cartelle e foglie sono sempre in ordine crescente (senza maiuscole; ordinamento applicato a ogni modifica e al caricamento, quindi gli indici di percorso coincidono con ciò che si vede). Si trascinano sia foglie sia cartelle (payload `Moving`, bersaglio = cartella o "⤒ Sposta in cima (radice)"; non si può spostare una cartella dentro se stessa; un albero non accetta elementi dell'altro). Rilasciare su una foglia equivale a rilasciare nella sua cartella. Selezione multipla di foglie con Cmd/Ctrl+click (`NavState::sel_query/sel_conn`, azzerata a ogni modifica degli alberi): trascinando una foglia selezionata si spostano tutte. Ogni spostamento salva lo stato precedente (`undo`) e il bottone **Annulla** nell'intestazione della sezione lo ripristina; altre modifiche (nuova/rinomina/elimina) azzerano l'undo. Eliminando una cartella di connessioni le connessioni tornano in radice (`Store::sync`). Le intestazioni usano `dnd_header` (`CollapsingState`) perché `CollapsingHeader` non permette il drag.
 - **Filtro tabelle con record**: bottone `#` a destra del filtro delle Connessioni; mostra solo le tabelle con `NUM_ROWS > 1` da `USER_TABLES` (statistiche, `Schema::row_counts`: potrebbero essere non aggiornate).
 - **Ricerca nell'editor**: `editor_tools::find_all` evidenzia tutte le occorrenze (`highlight_matches`, ritagliate all'area dell'editor) con contatore "N di M"; quella selezionata ha un colore diverso. Scroll orizzontale: la `ScrollArea` interna di `egui_code_editor` scarta i target impostati da fuori (`scroll_to_rect`) ma consuma `scroll_delta`, quindi si salta con `ui.scroll_with_delta` al frame dopo (`FindState::reveal_dx`, calcolato nel frame del salto); quello verticale lo gestisce già il crate.
+- **Geometrie Oracle (SDO_GEOMETRY)**: `oracle::kind_of` classifica `SDO_GEOMETRY`/`OBJECT` come `Kind::Geometry`; `read_cell` (ora con `&mut Row`, serve `take`) legge l'oggetto e `geometry_wkt` ne estrae `SDO_GTYPE`, `SDO_SRID`, `SDO_POINT`, `SDO_ELEM_INFO`, `SDO_ORDINATES`; `sdo::to_wkt` li converte in testo `SRID=n;WKT` (POINT, LINESTRING, POLYGON, multi-geometrie; rettangoli a 2 angoli espansi a 5 vertici). Altri tipi oggetto mostrano `<oggetto NOME>`; se non leggibile `<non leggibile>`. Cella in sola lettura come testo.
+- **Finestra valore**: se il testo è JSON valido (oggetto o array) compare il bottone **{ } Formatta JSON**, che lo riscrive indentato con `serde_json::to_string_pretty` (poi ✔ Applica per salvarlo nello staging).
+- **Revisione driver**: `vendor/oracledb.patch` contiene le differenze tra `vendor/oracledb` e il crate originale; `REVIEW.md` raccoglie la revisione del codice.
 - **Export CSV**: separatore `;` (`csv_line`); `csv_field` mette tra virgolette i campi che contengono `,`, `;`, virgolette, a capo o spazi ai bordi.
