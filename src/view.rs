@@ -680,6 +680,13 @@ pub fn show_value_viewer(ui: &mut egui::Ui, tab: &mut QueryTab) {
                 if ui.button("Copia").clicked() {
                     copy = true;
                 }
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&v.text)
+                    && (json.is_object() || json.is_array())
+                    && ui.button("{ } Formatta JSON").clicked()
+                    && let Ok(pretty) = serde_json::to_string_pretty(&json)
+                {
+                    v.text = pretty;
+                }
                 ui.weak(format!(
                     "{} caratteri · {} righe{}",
                     v.text.chars().count(),
