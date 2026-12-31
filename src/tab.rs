@@ -1,6 +1,7 @@
 use rust_i18n::t;
 use crate::db::{Interrupter, QueryResult};
 use crate::edit::{EditCell, Edits};
+use crate::find_bar::{Caret, FindState};
 use std::collections::HashMap;
 use crate::db::pool::PooledConnection;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -69,6 +70,8 @@ pub struct ValueViewer {
     /// Sezione di struttura di appartenenza (None = risultato dei dati).
     pub scope: Option<Section>,
     pub editable: bool,
+    pub find: FindState,
+    pub caret: Caret,
 }
 
 /// Modifiche in sospeso su una sezione di struttura (colonne, indici...).
@@ -98,6 +101,8 @@ pub struct QueryTab {
     /// Sezioni tabellari (colonne, vincoli, indici...) caricate alla prima apertura.
     pub aux: HashMap<Section, Result<QueryResult, String>>,
     pub ddl: Option<Result<String, String>>,
+    pub ddl_find: FindState,
+    pub ddl_caret: Caret,
     pub aux_pending: Option<(Section, Receiver<Result<QueryResult, String>>)>,
     /// Esegui automaticamente al prossimo frame (tab di un oggetto).
     pub auto_run: bool,
@@ -162,6 +167,8 @@ impl QueryTab {
             section: Section::Data,
             aux: HashMap::new(),
             ddl: None,
+            ddl_find: FindState::default(),
+            ddl_caret: Caret::default(),
             aux_pending: None,
             export: None,
             export_msg: None,
@@ -197,18 +204,4 @@ impl QueryTab {
             schema_msg: None,
         }
     }
-}
-
-/// Barra di ricerca dell'editor.
-#[derive(Default)]
-pub struct FindState {
-    pub open: bool,
-    pub text: String,
-    pub match_case: bool,
-    pub focus: bool,
-    /// Selezione da applicare all'editor al prossimo frame (indici in caratteri).
-    pub jump: Option<(usize, usize)>,
-    pub not_found: bool,
-    /// Scroll orizzontale (px) da applicare all'editor al prossimo frame.
-    pub reveal_dx: f32,
 }

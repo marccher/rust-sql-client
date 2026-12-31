@@ -10,7 +10,8 @@ pub enum NavAction {
     Select(u64),
     Connect(u64),
     Refresh(u64),
-    NewConnection,
+    /// Nuova connessione nella cartella indicata (vuoto = radice).
+    NewConnection(Vec<usize>),
     EditConnection(u64),
     NewEditor(u64, Option<String>),
     OpenObject {
@@ -29,6 +30,8 @@ pub enum NavAction {
     ConnFolderNew(Vec<usize>, String),
     ConnFolderRename(Vec<usize>, String),
     ConnFolderDelete(Vec<usize>),
+    /// Azione già confermata dall'utente: si esegue senza richiedere altro.
+    Confirmed(Box<NavAction>),
 }
 
 /// I due alberi trascinabili: un elemento non passa dall'uno all'altro.
@@ -68,6 +71,8 @@ pub struct NavState {
     pub sel_query: Selection,
     pub sel_conn: Selection,
     pub folder_dialog: Option<(FolderDlg, String)>,
+    /// Azione distruttiva in attesa di conferma, con il messaggio da mostrare.
+    pub confirm: Option<(NavAction, String)>,
 }
 
 /// (tipo Oracle, chiave i18n dell'etichetta, icona)
@@ -130,6 +135,28 @@ pub fn show(
         query_section(ui, snippets, nav, actions);
     });
     folder_dialog(ui.ctx(), nav, actions);
+    confirm_dialog(ui.ctx(), nav, actions);
+}
+
+fn confirm_dialog(ctx: &egui::Context, nav: &mut NavState, actions: &mut Vec<NavAction>) {
+    let Some((_, msg)) = &nav.confirm else {
+        return;
+    };
+    let (mut ok, mut cancel) = (false, false);
+    egui::Modal::new(egui::Id::new("nav_confirm_dialog")).show(ctx, |ui| {
+        ui.set_max_width(380.0);
+        ui.label(msg.as_str());
+        ui.horizontal(|ui| {
+            ok = ui.button(t!("navigator.delete")).clicked();
+            cancel = ui.button(t!("navigator.cancel")).clicked();
+        });
+    });
+    if ok && let Some((action, _)) = nav.confirm.take() {
+        actions.push(NavAction::Confirmed(Box::new(action)));
+    }
+    if cancel {
+        nav.confirm = None;
+    }
 }
 
 fn folder_dialog(ctx: &egui::Context, nav: &mut NavState, actions: &mut Vec<NavAction>) {
@@ -280,7 +307,7 @@ fn connections_section(
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if plus_button(ui).on_hover_text(t!("navigator.new_connection")).clicked() {
-                actions.push(NavAction::NewConnection);
+                actions.push(NavAction::NewConnection(vec![]));
             }
             if ui.small_button("📁").on_hover_text(t!("navigator.new_folder")).clicked() {
                 actions.push(NavAction::ConnFolderDialog(FolderDlg::New(vec![])));
@@ -381,6 +408,10 @@ fn connections_section(
             header
         };
         let mut menu = |ui: &mut egui::Ui, actions: &mut Vec<NavAction>, path: &[usize]| {
+            if ui.button(t!("navigator.new_connection_dots")).clicked() {
+                actions.push(NavAction::NewConnection(path.to_vec()));
+                ui.close();
+            }
             if ui.button(t!("navigator.new_folder_dots")).clicked() {
                 actions.push(NavAction::ConnFolderDialog(FolderDlg::New(path.to_vec())));
                 ui.close();

@@ -75,19 +75,25 @@ pub struct ConnDialog {
     test_rx: Option<Receiver<Result<(), String>>>,
     /// (successo, testo)
     message: Option<(bool, String)>,
+    confirm_delete: bool,
+    folder: Vec<usize>,
 }
 
 impl ConnDialog {
-    pub fn open_new(&mut self) {
+    /// Nuova connessione, da creare nella cartella `folder` (vuoto = radice).
+    pub fn open_new(&mut self, folder: Vec<usize>) {
+        self.folder = folder;
         self.open = true;
         self.draft = Draft::new();
         self.message = None;
+        self.confirm_delete = false;
     }
 
     pub fn open_edit(&mut self, c: &SavedConnection) {
         self.open = true;
         self.draft = Draft::from(c);
         self.message = None;
+        self.confirm_delete = false;
     }
 
     fn start_test(&mut self, ctx: &egui::Context) {
@@ -142,7 +148,6 @@ impl ConnDialog {
         let mut delete = false;
         let mut test = false;
         let mut cancel_test = false;
-        let mut select: Option<Option<u64>> = None;
         let mut used_colors: Vec<[u8; 3]> = Vec::new();
         for c in store.connections.iter().filter(|c| Some(c.id) != self.draft.id) {
             if let Some(rgb) = c.color
@@ -152,39 +157,17 @@ impl ConnDialog {
             }
         }
         egui::Modal::new(egui::Id::new("connections_dialog")).show(ctx, |ui| {
-                ui.set_width(640.0);
+                ui.set_width(460.0);
                 ui.horizontal(|ui| {
                     ui.heading(t!("conn_dialog.title"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(t!("conn_dialog.close")).clicked() {
+                        if ui.button("✖").on_hover_text(t!("conn_dialog.close")).clicked() {
                             open = false;
                         }
                     });
                 });
                 ui.separator();
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(170.0);
-                        ui.strong(t!("conn_dialog.saved_list"));
-                        egui::ScrollArea::vertical()
-                            .id_salt("conn_list")
-                            .max_height(240.0)
-                            .show(ui, |ui| {
-                                for c in &store.connections {
-                                    if ui
-                                        .selectable_label(self.draft.id == Some(c.id), &c.name)
-                                        .clicked()
-                                    {
-                                        select = Some(Some(c.id));
-                                    }
-                                }
-                            });
-                        if ui.button(t!("conn_dialog.new")).clicked() {
-                            select = Some(None);
-                        }
-                    });
-                    ui.separator();
-                    ui.vertical(|ui| {
+                ui.vertical(|ui| {
                         egui::Grid::new("conn_form").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
                             let d = &mut self.draft;
                             let field = |ui: &mut egui::Ui, label: &str, v: &mut String| {
@@ -248,12 +231,26 @@ impl ConnDialog {
                                 .add_enabled(self.draft.id.is_some(), egui::Button::new(t!("conn_dialog.delete")))
                                 .clicked()
                             {
-                                delete = true;
+                                self.confirm_delete = true;
                             }
                             if testing {
                                 ui.spinner();
                             }
                         });
+                        if self.confirm_delete {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(200, 0, 0),
+                                    t!("conn_dialog.confirm_delete", name = self.draft.name.as_str()),
+                                );
+                                if ui.button(t!("conn_dialog.delete")).clicked() {
+                                    delete = true;
+                                }
+                                if ui.button(t!("conn_dialog.cancel")).clicked() {
+                                    self.confirm_delete = false;
+                                }
+                            });
+                        }
                         if let Some((ok, msg)) = &self.message {
                             let color = if *ok {
                                 egui::Color32::from_rgb(0x2e, 0x9e, 0x44)
@@ -262,7 +259,6 @@ impl ConnDialog {
                             };
                             ui.colored_label(color, msg.as_str());
                         }
-                    });
                 });
             });
         self.open = open;
@@ -271,13 +267,6 @@ impl ConnDialog {
             self.test_rx = None;
         }
 
-        if let Some(sel) = select {
-            self.message = None;
-            self.draft = match sel.and_then(|id| store.get(id)) {
-                Some(c) => Draft::from(c),
-                None => Draft::new(),
-            };
-        }
         if test {
             self.start_test(ctx);
         }
@@ -292,7 +281,11 @@ impl ConnDialog {
                     {
                         err = Some(e);
                     }
+                    let is_new = self.draft.id.is_none();
                     store.upsert(saved);
+                    if is_new {
+                        store.put_in_folder(id, &self.folder);
+                    }
                     if let Err(e) = store.save() {
                         err = Some(e);
                     }
@@ -307,10 +300,10 @@ impl ConnDialog {
             }
         }
         if delete && let Some(id) = self.draft.id {
+            self.confirm_delete = false;
             store.remove(id);
             let _ = store.save();
-            self.draft = Draft::new();
-            self.message = None;
+            self.open = false;
             events.push(DialogEvent::Deleted(id));
         }
         events

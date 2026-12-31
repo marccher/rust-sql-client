@@ -24,6 +24,7 @@ use crate::view::{
     render_results_table, show_value_viewer,
 };
 use crate::editor_tools;
+use crate::find_bar::{self, Caret};
 use egui_code_editor::{CodeEditor, Syntax};
 
 fn byte_of(s: &str, char_idx: usize) -> usize {
@@ -123,7 +124,7 @@ impl SqlClientApp {
 
         let mut dialog = ConnDialog::default();
         if store.connections.is_empty() {
-            dialog.open_new();
+            dialog.open_new(vec![]);
         }
 
         Self {
@@ -831,6 +832,22 @@ impl SqlClientApp {
 
     fn apply_nav_actions(&mut self, ctx: &egui::Context, actions: Vec<NavAction>) {
         for a in actions {
+            let a = match a {
+                NavAction::Confirmed(inner) => *inner,
+                NavAction::ConnFolderDelete(ref path) if self.store.root.at(path).is_some_and(|f| f.count() > 0) => {
+                    let f = self.store.root.at(path).unwrap();
+                    let msg = t!("app.confirm_delete_conn_folder", name = f.name.as_str(), n = f.count());
+                    self.nav.confirm = Some((a, msg.to_string()));
+                    continue;
+                }
+                NavAction::SnippetDelete(ref path, None) if self.snippets.root.at(path).is_some_and(|f| f.count() > 0) => {
+                    let f = self.snippets.root.at(path).unwrap();
+                    let msg = t!("app.confirm_delete_query_folder", name = f.name.as_str(), n = f.count());
+                    self.nav.confirm = Some((a, msg.to_string()));
+                    continue;
+                }
+                a => a,
+            };
             // Le modifiche agli alberi cambiano gli indici: la selezione non vale più.
             if matches!(
                 a,
@@ -861,7 +878,7 @@ impl SqlClientApp {
                         s.clear();
                     }
                 }
-                NavAction::NewConnection => self.dialog.open_new(),
+                NavAction::NewConnection(folder) => self.dialog.open_new(folder),
                 NavAction::EditConnection(id) => {
                     if let Some(c) = self.store.get(id) {
                         self.dialog.open_edit(c);
@@ -902,6 +919,7 @@ impl SqlClientApp {
                     }
                 }),
                 NavAction::ConnFolderDelete(path) => self.store.edit_folders(|r| r.remove_folder(&path)),
+                NavAction::Confirmed(_) => {} // già spacchettata sopra
                 NavAction::OpenObject {
                     conn,
                     object_type,
@@ -1076,32 +1094,6 @@ fn underline_spans(ui: &egui::Ui, output: &egui::text_edit::TextEditOutput, span
         let y = output.galley_pos.y + a.bottom();
         let (x0, x1) = (output.galley_pos.x + a.left(), output.galley_pos.x + b.left());
         painter.line_segment([egui::pos2(x0, y), egui::pos2(x1, y)], stroke);
-    }
-}
-
-/// Evidenzia le occorrenze della ricerca; quella selezionata ha un colore diverso.
-fn highlight_matches(
-    ui: &egui::Ui,
-    output: &egui::text_edit::TextEditOutput,
-    matches: &[(usize, usize)],
-    selection: Option<(usize, usize)>,
-) {
-    let clip = output.response.rect.intersect(ui.max_rect()).intersect(ui.clip_rect());
-    let painter = ui.painter().with_clip_rect(clip);
-    let other = egui::Color32::from_rgba_unmultiplied(255, 220, 0, 80);
-    let current = egui::Color32::from_rgba_unmultiplied(255, 120, 0, 170);
-    for &(from, to) in matches {
-        let a = output.galley.pos_from_cursor(egui::text::CCursor::new(from));
-        let b = output.galley.pos_from_cursor(egui::text::CCursor::new(to));
-        if (a.bottom() - b.bottom()).abs() > 1.0 {
-            continue;
-        }
-        let rect = egui::Rect::from_min_max(egui::pos2(a.left(), a.top()), egui::pos2(b.left(), a.bottom()))
-            .translate(output.galley_pos.to_vec2());
-        if rect.intersects(clip) {
-            let color = if selection == Some((from, to)) { current } else { other };
-            painter.rect_filled(rect, 2.0, color);
-        }
     }
 }
 
@@ -1500,34 +1492,18 @@ impl eframe::App for SqlClientApp {
                         .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
                     let mut run = shortcut && !running;
                     let mut explain = false;
-                    let (open_find, find_next, find_prev, fmt_key) = ui.input_mut(|i| {
-                        use egui::{Key, Modifiers};
-                        let fmt = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::F);
-                        (
-                            !fmt && i.consume_key(Modifiers::COMMAND, Key::F),
-                            i.consume_key(Modifiers::COMMAND, Key::G) || i.consume_key(Modifiers::NONE, Key::F3),
-                            i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::G)
-                                || i.consume_key(Modifiers::SHIFT, Key::F3),
-                            fmt,
-                        )
+                    let fmt_key = ui.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::F)
                     });
-                    let mut do_find: Option<bool> = None;
+                    // Con la finestra del valore aperta le scorciatoie sono sue.
+                    let (open_find, do_find) = if tab.viewer.is_some() {
+                        (false, None)
+                    } else {
+                        find_bar::keys(ui)
+                    };
                     let mut do_format = fmt_key;
                     if open_find {
-                        tab.find.open = true;
-                        tab.find.focus = true;
-                        if let Some((a, b)) = tab.selection {
-                            let sel: String = tab.sql.chars().skip(a).take(b - a).collect();
-                            if !sel.contains('\n') {
-                                tab.find.text = sel;
-                            }
-                        }
-                    }
-                    if find_next {
-                        do_find = Some(false);
-                    }
-                    if find_prev {
-                        do_find = Some(true);
+                        tab.find.open(&tab.sql, tab.selection);
                     }
 
                     ui.horizontal_wrapped(|ui| {
@@ -1561,8 +1537,7 @@ impl eframe::App for SqlClientApp {
                             do_format = true;
                         }
                         if ui.button(t!("app.find")).on_hover_text(t!("app.find_tip")).clicked() {
-                            tab.find.open = true;
-                            tab.find.focus = true;
+                            tab.find.open(&tab.sql, tab.selection);
                         }
                         ui.separator();
                         let ops = tab.dirty.load(Ordering::Relaxed);
@@ -1606,66 +1581,11 @@ impl eframe::App for SqlClientApp {
 
                     ui.separator();
 
-                    let matches = if tab.find.open {
-                        editor_tools::find_all(&tab.sql, &tab.find.text, tab.find.match_case)
-                    } else {
-                        Vec::new()
-                    };
-                    if tab.find.open {
-                        ui.horizontal(|ui| {
-                            ui.label(t!("app.find_label"));
-                            let r = ui.add(
-                                egui::TextEdit::singleline(&mut tab.find.text).desired_width(220.0),
-                            );
-                            if std::mem::take(&mut tab.find.focus) {
-                                r.request_focus();
-                            }
-                            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                tab.find.open = false;
-                            }
-                            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                let back = ui.input(|i| i.modifiers.shift);
-                                do_find = Some(back);
-                            }
-                            if ui.button("⏶").on_hover_text(t!("app.find_prev")).clicked() {
-                                do_find = Some(true);
-                            }
-                            if ui.button("⏷").on_hover_text(t!("app.find_next")).clicked() {
-                                do_find = Some(false);
-                            }
-                            ui.checkbox(&mut tab.find.match_case, "Aa")
-                                .on_hover_text(t!("app.match_case"));
-                            if matches.is_empty() {
-                                if !tab.find.text.is_empty() {
-                                    ui.colored_label(palette(ui).error, t!("app.no_results"));
-                                }
-                            } else {
-                                let current = matches.iter().position(|&m| Some(m) == tab.selection);
-                                ui.label(match current {
-                                    Some(i) => t!("app.match_of", i = i + 1, total = matches.len()).to_string(),
-                                    None => t!("app.n_results", n = matches.len()).to_string(),
-                                });
-                            }
-                            if ui.button("✖").clicked() {
-                                tab.find.open = false;
-                            }
-                        });
-                    }
-                    if let Some(back) = do_find {
-                        let from = match (tab.selection, back) {
-                            (Some((a, _)), true) => a,
-                            (Some((_, b)), false) => b,
-                            (None, _) => tab.cursor,
-                        };
-                        let hit = editor_tools::find(&tab.sql, &tab.find.text, from, back, tab.find.match_case);
-                        tab.find.not_found = hit.is_none() && !tab.find.text.is_empty();
-                        tab.find.jump = hit;
-                    }
-                    if do_format {
-                        let (a, b) = tab.selection.unwrap_or((0, tab.sql.chars().count()));
-                        let (b0, b1) = (byte_of(&tab.sql, a), byte_of(&tab.sql, b));
+                    let mut caret = Caret { cursor: tab.cursor, selection: tab.selection };
+                    let mut matches = tab.find.bar(ui, &tab.sql, &caret, do_find, true);
+                    if do_format || tab.find.replace_pending() {
                         // Salva il testo attuale come punto di undo, altrimenti
-                        // il formato dell'intero testo non è annullabile.
+                        // la modifica dell'intero testo non è annullabile.
                         let id = egui::Id::new(format!("editor_{}", tab.id));
                         if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
                             let mut undoer = st.undoer();
@@ -1674,8 +1594,15 @@ impl eframe::App for SqlClientApp {
                             st.set_undoer(undoer);
                             st.store(ui.ctx(), id);
                         }
+                    }
+                    if do_format {
+                        let (a, b) = tab.selection.unwrap_or((0, tab.sql.chars().count()));
+                        let (b0, b1) = (byte_of(&tab.sql, a), byte_of(&tab.sql, b));
                         let formatted = editor_tools::format_sql(&tab.sql[b0..b1]);
                         tab.sql.replace_range(b0..b1, formatted.trim());
+                    }
+                    if tab.find.apply_replace(&mut tab.sql, &mut caret) {
+                        matches = editor_tools::find_all(&tab.sql, &tab.find.text, tab.find.match_case);
                     }
 
                     let has_output =
@@ -1693,10 +1620,7 @@ impl eframe::App for SqlClientApp {
                             Some(c) => egui::Stroke::new(4.0, c),
                             None => egui::Stroke::NONE,
                         };
-                        let dx = std::mem::take(&mut tab.find.reveal_dx);
-                        if dx != 0.0 {
-                            ui.scroll_with_delta(egui::vec2(-dx, 0.0));
-                        }
+                        tab.find.reveal(ui);
                         let (output, _) = egui::Frame::new()
                             .stroke(stroke)
                             .inner_margin(0.0)
@@ -1714,30 +1638,9 @@ impl eframe::App for SqlClientApp {
                             .inner;
                         let schema = tab.conn.and_then(|c| self.sessions.get(&c));
                         underline_spans(ui, &output, &error_spans(ui.ctx(), tab, schema));
-                        highlight_matches(ui, &output, &matches, tab.selection);
-                        if let Some((a, b)) = tab.find.jump.take() {
-                            let id = output.response.id;
-                            if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
-                                st.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(
-                                    egui::text::CCursor::new(a),
-                                    egui::text::CCursor::new(b),
-                                )));
-                                st.store(ui.ctx(), id);
-                            }
-                            ui.ctx().memory_mut(|m| m.request_focus(id));
-                            tab.cursor = b;
-                            tab.selection = Some((a, b));
-                            // Scroll orizzontale: la ScrollArea interna dell'editor non
-                            // accetta target da fuori, ma consuma `scroll_delta` (al frame dopo).
-                            let x = output.galley_pos.x + output.galley.pos_from_cursor(egui::text::CCursor::new(b)).left();
-                            tab.find.reveal_dx = x - ui.max_rect().center().x;
-                            ui.ctx().request_repaint();
-                        } else if let Some(range) = output.cursor_range {
-                            let a: usize = range.primary.index.into();
-                            let b: usize = range.secondary.index.into();
-                            tab.cursor = a;
-                            tab.selection = (a != b).then(|| (a.min(b), a.max(b)));
-                        }
+                        tab.find.after(ui, &output, &matches, &mut caret);
+                        tab.cursor = caret.cursor;
+                        tab.selection = caret.selection;
                         if let Some(schema) = tab.conn.and_then(|c| self.sessions.get(&c)) {
                             completion_ui::update(
                                 ui,
@@ -1756,8 +1659,11 @@ impl eframe::App for SqlClientApp {
                     let full = ui.available_rect_before_wrap();
                     const MIN_PART: f32 = 60.0;
                     const HANDLE: f32 = 6.0;
-                    let top_h = (full.height() * frac)
-                        .clamp(MIN_PART, (full.height() - MIN_PART).max(MIN_PART));
+                    let top_h = if has_output {
+                        (full.height() * frac).clamp(MIN_PART, (full.height() - MIN_PART).max(MIN_PART))
+                    } else {
+                        full.height()
+                    };
                     let top_rect = egui::Rect::from_min_size(full.min, egui::vec2(full.width(), top_h));
                     ui.scope_builder(egui::UiBuilder::new().id_salt(panel_id).max_rect(top_rect), editor_ui);
                     let handle = egui::Rect::from_min_size(
@@ -1932,19 +1838,28 @@ impl eframe::App for SqlClientApp {
                                 ui.colored_label(palette(ui).error, e.as_str());
                             }
                             Some(Ok(text)) => {
+                                let (open_find, step) = find_bar::keys(ui);
+                                if open_find {
+                                    tab.ddl_find.open(text, tab.ddl_caret.selection);
+                                }
                                 ui.horizontal(|ui| {
                                     if ui.button(t!("app.copy")).clicked() {
                                         ui.ctx().copy_text(text.clone());
                                     }
+                                    if ui.button(t!("app.find")).on_hover_text(t!("app.find_tip")).clicked() {
+                                        tab.ddl_find.open(text, tab.ddl_caret.selection);
+                                    }
                                     ui.weak(t!("app.n_rows", n = text.lines().count()));
                                 });
+                                let matches = tab.ddl_find.bar(ui, text, &tab.ddl_caret, step, false);
                                 let row_h = ui.fonts_mut(|f| {
                                     f.row_height(&egui::FontId::monospace(FONT_SIZE))
                                 });
                                 let rows = ((ui.available_height() / row_h).floor() as usize).max(4);
+                                tab.ddl_find.reveal(ui);
                                 // &str come buffer: sola lettura.
                                 let mut ro: &str = text;
-                                CodeEditor::default()
+                                let (output, _) = CodeEditor::default()
                                     .id_source(format!("ddl_{}", tab.id))
                                     .with_rows(rows)
                                     .with_fontsize(FONT_SIZE)
@@ -1952,6 +1867,7 @@ impl eframe::App for SqlClientApp {
                                     .with_numlines(true)
                                     .vscroll(true)
                                     .show(ui, &mut ro, &self.syntax);
+                                tab.ddl_find.after(ui, &output, &matches, &mut tab.ddl_caret);
                             }
                         },
                     }
@@ -2197,5 +2113,7 @@ fn make_viewer(
         target: editable.then_some((row, col)),
         scope,
         editable,
+        find: Default::default(),
+        caret: Default::default(),
     })
 }
