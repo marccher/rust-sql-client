@@ -105,9 +105,15 @@ pub fn dbeaver_visuals(dark: bool) -> egui::Visuals {
         v.faint_bg_color = rgb(0x2b, 0x2b, 0x2b);
         v.selection.bg_fill = rgb(0x21, 0x42, 0x83);
         v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, rgb(0x55, 0x58, 0x5a));
-        v.widgets.inactive.weak_bg_fill = rgb(0x55, 0x59, 0x5c);
-        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, rgb(0x70, 0x74, 0x77));
-        v.widgets.hovered.weak_bg_fill = rgb(0x5a, 0x60, 0x66);
+        // Bottoni ben distinti dal pannello: riempimento più chiaro, bordo
+        // evidente e accento blu al passaggio del mouse / alla pressione.
+        let accent = rgb(0x4a, 0x88, 0xc7);
+        v.widgets.inactive.weak_bg_fill = rgb(0x5c, 0x61, 0x65);
+        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, rgb(0x88, 0x8c, 0x90));
+        v.widgets.hovered.weak_bg_fill = rgb(0x66, 0x6d, 0x75);
+        v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, accent);
+        v.widgets.active.weak_bg_fill = rgb(0x2f, 0x5f, 0x9e);
+        v.widgets.active.bg_stroke = egui::Stroke::new(1.0, accent);
         v
     } else {
         let mut v = egui::Visuals::light();
@@ -118,9 +124,15 @@ pub fn dbeaver_visuals(dark: bool) -> egui::Visuals {
         v.selection.bg_fill = rgb(0xc5, 0xdc, 0xf5);
         v.selection.stroke = egui::Stroke::new(1.0, egui::Color32::BLACK);
         v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, grey(0xd8));
-        v.widgets.inactive.weak_bg_fill = grey(0xd9);
-        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, grey(0xb4));
+        // Bottoni ben distinti dal pannello grigio: fondo bianco, bordo più
+        // scuro e accento blu al passaggio del mouse / alla pressione.
+        let accent = rgb(0x3c, 0x7f, 0xd1);
+        v.widgets.inactive.weak_bg_fill = grey(0xfc);
+        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, grey(0x98));
         v.widgets.hovered.weak_bg_fill = rgb(0xd6, 0xe6, 0xf7);
+        v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, accent);
+        v.widgets.active.weak_bg_fill = rgb(0xb4, 0xd2, 0xf2);
+        v.widgets.active.bg_stroke = egui::Stroke::new(1.0, accent);
         // egui usa un grigio (60) per il testo: meglio quasi nero
         let ink = egui::Stroke::new(1.0, grey(0x10));
         v.widgets.noninteractive.fg_stroke = ink;
