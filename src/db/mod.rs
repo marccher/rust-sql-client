@@ -3,6 +3,7 @@ pub mod pool;
 mod sdo;
 
 use std::fmt;
+use rust_i18n::t;
 
 /// Valore di una cella: distingue NULL da stringa vuota.
 #[derive(Debug, Clone)]
@@ -48,8 +49,8 @@ pub enum DbError {
 impl fmt::Display for DbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DbError::Connection(e) => write!(f, "Connessione fallita: {e}"),
-            DbError::Query(e) => write!(f, "Errore query: {e}"),
+            DbError::Connection(e) => write!(f, "{}", t!("db.connection_failed", e = e)),
+            DbError::Query(e) => write!(f, "{}", t!("db.query_error", e = e)),
         }
     }
 }

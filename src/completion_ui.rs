@@ -1,3 +1,4 @@
+use rust_i18n::t;
 use crate::completion::{self, Item, Kind};
 use crate::schema::Schema;
 use crate::tab::QueryTab;
@@ -206,7 +207,7 @@ fn draw(
                         if loading {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.weak("Caricamento metadati...");
+                                ui.weak(t!("completion_ui.loading"));
                             });
                         }
                     });

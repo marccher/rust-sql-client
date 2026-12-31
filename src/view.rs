@@ -1,3 +1,4 @@
+use rust_i18n::t;
 use crate::edit::{EditCell, Edits, GridEdit, col_editable, current_text};
 use crate::db::{CellValue, QueryResult};
 use crate::tab::QueryTab;
@@ -277,7 +278,7 @@ pub fn render_results_table(
                                 let off = pal.header_text.gamma_multiply(0.35);
                                 let resp = ui
                                     .interact(icon_rect, ui.id().with(("sort", c)), egui::Sense::click())
-                                    .on_hover_text("Ordina (asc → desc → nessuno)")
+                                    .on_hover_text(t!("view.sort_hint"))
                                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                                 let ctr = icon_rect.center();
                                 let tri = |dy: f32, dir: f32, color: egui::Color32| {
@@ -588,10 +589,10 @@ pub fn render_record(
         .column(Column::initial(220.0).at_least(80.0).clip(true))
         .column(Column::remainder().at_least(120.0).clip(true))
         .header(22.0, |mut header| {
-            for title in ["Colonna", "Valore"] {
+            for title in [t!("view.column"), t!("view.value")] {
                 header.col(|ui| {
                     header_cell(ui, &pal);
-                    ui.label(egui::RichText::new(title).color(pal.header_text));
+                    ui.label(egui::RichText::new(&*title).color(pal.header_text));
                 });
             }
         })
@@ -651,11 +652,11 @@ pub fn cell_interactions(
         *open_cell = Some((row, col));
     }
     resp.context_menu(|ui| {
-        if ui.button("Visualizza / modifica valore").clicked() {
+        if ui.button(t!("view.open_value")).clicked() {
             *open_cell = Some((row, col));
             ui.close();
         }
-        if ui.button("Copia valore").clicked() {
+        if ui.button(t!("view.copy_value")).clicked() {
             ui.ctx().copy_text(cell_text(cell));
             ui.close();
         }
@@ -679,31 +680,31 @@ pub fn show_value_viewer(ui: &mut egui::Ui, tab: &mut QueryTab) {
                 if v.editable {
                     let changed = v.text != v.orig;
                     if ui
-                        .add_enabled(changed, egui::Button::new("✔ Applica"))
-                        .on_hover_text("Prepara la modifica: poi salva dalla griglia")
+                        .add_enabled(changed, egui::Button::new(t!("view.apply")))
+                        .on_hover_text(t!("view.apply_hint"))
                         .clicked()
                     {
                         apply = true;
                     }
-                    if ui.add_enabled(changed, egui::Button::new("↩ Ripristina")).clicked() {
+                    if ui.add_enabled(changed, egui::Button::new(t!("view.restore"))).clicked() {
                         v.text = v.orig.clone();
                     }
                 }
-                if ui.button("Copia").clicked() {
+                if ui.button(t!("view.copy")).clicked() {
                     copy = true;
                 }
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(&v.text)
                     && (json.is_object() || json.is_array())
-                    && ui.button("{ } Formatta JSON").clicked()
+                    && ui.button(t!("view.format_json")).clicked()
                     && let Ok(pretty) = serde_json::to_string_pretty(&json)
                 {
                     v.text = pretty;
                 }
-                ui.weak(format!(
-                    "{} caratteri · {} righe{}",
-                    v.text.chars().count(),
-                    v.text.lines().count().max(1),
-                    if v.editable { "" } else { " · sola lettura" }
+                ui.weak(t!(
+                    "view.stats",
+                    chars = v.text.chars().count(),
+                    lines = v.text.lines().count().max(1),
+                    ro = if v.editable { "".to_string() } else { t!("view.read_only").to_string() }
                 ));
             });
             ui.separator();

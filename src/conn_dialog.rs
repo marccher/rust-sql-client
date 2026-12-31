@@ -1,5 +1,6 @@
 use crate::connections::{self, SavedConnection, Store};
 use crate::db::oracle::OracleConnection;
+use rust_i18n::t;
 use std::sync::mpsc::{self, Receiver};
 
 #[derive(Default, Clone)]
@@ -39,15 +40,15 @@ impl Draft {
     }
 
     fn to_saved(&self, id: u64) -> Result<SavedConnection, String> {
-        let port: u16 = self.port.trim().parse().map_err(|_| "Porta non valida")?;
+        let port: u16 = self.port.trim().parse().map_err(|_| t!("conn_dialog.invalid_port").to_string())?;
         for (v, what) in [
-            (&self.name, "Nome"),
-            (&self.host, "Host"),
-            (&self.service, "Service name"),
-            (&self.user, "Utente"),
+            (&self.name, t!("conn_dialog.name")),
+            (&self.host, t!("conn_dialog.host")),
+            (&self.service, t!("conn_dialog.service")),
+            (&self.user, t!("conn_dialog.user")),
         ] {
             if v.trim().is_empty() {
-                return Err(format!("{what} obbligatorio"));
+                return Err(t!("conn_dialog.required", what = what).to_string());
             }
         }
         Ok(SavedConnection {
@@ -131,7 +132,7 @@ impl ConnDialog {
         {
             self.test_rx = None;
             self.message = Some(match res {
-                Ok(()) => (true, "Connessione riuscita".into()),
+                Ok(()) => (true, t!("conn_dialog.test_ok").to_string()),
                 Err(e) => (false, e),
             });
         }
@@ -153,9 +154,9 @@ impl ConnDialog {
         egui::Modal::new(egui::Id::new("connections_dialog")).show(ctx, |ui| {
                 ui.set_width(640.0);
                 ui.horizontal(|ui| {
-                    ui.heading("Connessioni");
+                    ui.heading(t!("conn_dialog.title"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Chiudi").clicked() {
+                        if ui.button(t!("conn_dialog.close")).clicked() {
                             open = false;
                         }
                     });
@@ -164,7 +165,7 @@ impl ConnDialog {
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(170.0);
-                        ui.strong("Salvate");
+                        ui.strong(t!("conn_dialog.saved_list"));
                         egui::ScrollArea::vertical()
                             .id_salt("conn_list")
                             .max_height(240.0)
@@ -178,7 +179,7 @@ impl ConnDialog {
                                     }
                                 }
                             });
-                        if ui.button("+ Nuova").clicked() {
+                        if ui.button(t!("conn_dialog.new")).clicked() {
                             select = Some(None);
                         }
                     });
@@ -191,13 +192,13 @@ impl ConnDialog {
                                 ui.add(egui::TextEdit::singleline(v).desired_width(300.0));
                                 ui.end_row();
                             };
-                            field(ui, "Nome", &mut d.name);
-                            field(ui, "Host", &mut d.host);
-                            field(ui, "Porta", &mut d.port);
-                            field(ui, "Service name", &mut d.service);
-                            field(ui, "Utente", &mut d.user);
-                            ui.label("Password");
-                            let hint = if d.id.is_some() { "(invariata)" } else { "" };
+                            field(ui, &t!("conn_dialog.name"), &mut d.name);
+                            field(ui, &t!("conn_dialog.host"), &mut d.host);
+                            field(ui, &t!("conn_dialog.port"), &mut d.port);
+                            field(ui, &t!("conn_dialog.service"), &mut d.service);
+                            field(ui, &t!("conn_dialog.user"), &mut d.user);
+                            ui.label(t!("conn_dialog.password"));
+                            let hint = if d.id.is_some() { t!("conn_dialog.unchanged") } else { "".into() };
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut d.password)
@@ -208,7 +209,7 @@ impl ConnDialog {
                                 ui.toggle_value(&mut d.show_password, "👁");
                             });
                             ui.end_row();
-                            ui.label("Colore");
+                            ui.label(t!("conn_dialog.color"));
                             ui.horizontal(|ui| {
                                 let mut on = d.color.is_some();
                                 if ui.checkbox(&mut on, "").changed() {
@@ -220,7 +221,7 @@ impl ConnDialog {
                                     for used in &used_colors {
                                         let [r, g, b] = *used;
                                         let swatch = egui::Button::new("").fill(egui::Color32::from_rgb(r, g, b)).min_size(egui::vec2(18.0, 18.0));
-                                        if ui.add(swatch).on_hover_text("Usa questo colore").clicked() {
+                                        if ui.add(swatch).on_hover_text(t!("conn_dialog.use_color")).clicked() {
                                             *rgb = *used;
                                         }
                                     }
@@ -229,22 +230,22 @@ impl ConnDialog {
                             ui.end_row();
                         });
                         ui.add_space(6.0);
-                        ui.weak("La password è salvata cifrata nella cartella di configurazione dell'utente.");
+                        ui.weak(t!("conn_dialog.password_note"));
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             let testing = self.test_rx.is_some();
                             if testing {
-                                if ui.button("Annulla test").clicked() {
+                                if ui.button(t!("conn_dialog.cancel_test")).clicked() {
                                     cancel_test = true;
                                 }
-                            } else if ui.button("Test connessione").clicked() {
+                            } else if ui.button(t!("conn_dialog.test")).clicked() {
                                 test = true;
                             }
-                            if ui.button("Salva").clicked() {
+                            if ui.button(t!("conn_dialog.save")).clicked() {
                                 save = true;
                             }
                             if ui
-                                .add_enabled(self.draft.id.is_some(), egui::Button::new("Elimina"))
+                                .add_enabled(self.draft.id.is_some(), egui::Button::new(t!("conn_dialog.delete")))
                                 .clicked()
                             {
                                 delete = true;
@@ -299,7 +300,7 @@ impl ConnDialog {
                     self.draft.password.clear();
                     self.message = Some(match err {
                         Some(e) => (false, e),
-                        None => (true, "Salvata".into()),
+                        None => (true, t!("conn_dialog.saved").to_string()),
                     });
                     events.push(DialogEvent::Saved(id));
                 }

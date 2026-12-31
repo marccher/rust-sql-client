@@ -1,4 +1,5 @@
 use crate::completion;
+use rust_i18n::t;
 use crate::completion_ui::{self, Popup};
 use crate::conn_dialog::{ConnDialog, DialogEvent};
 use crate::connections::{self, Store};
@@ -108,6 +109,13 @@ impl SqlClientApp {
         let next_tab_id = tabs.len() as u64 + 1;
         let active_tab = ws.active.min(tabs.len() - 1);
         let dark = ws.dark;
+        let lang = if ws.lang.is_empty() {
+            sys_locale::get_locale().unwrap_or_default()
+        } else {
+            ws.lang.clone()
+        };
+        let code = LANGUAGES.iter().find(|(c, _)| lang.starts_with(c)).map_or("en", |(c, _)| *c);
+        rust_i18n::set_locale(code);
         apply_theme(&cc.egui_ctx, dark);
         if ws.zoom >= 0.5 && ws.zoom <= 4.0 {
             cc.egui_ctx.set_zoom_factor(ws.zoom);
@@ -165,7 +173,7 @@ impl SqlClientApp {
     }
 
     fn pool_for(&mut self, conn: Option<u64>) -> Result<Arc<ConnectionPool>, String> {
-        let id = conn.ok_or("Seleziona una connessione per questo tab")?;
+        let id = conn.ok_or_else(|| t!("app.select_connection").to_string())?;
         if !self.sessions.contains_key(&id) && !self.session_errors.contains_key(&id) {
             self.connect(id);
         }
@@ -175,7 +183,7 @@ impl SqlClientApp {
                 .session_errors
                 .get(&id)
                 .cloned()
-                .unwrap_or_else(|| "Connessione non disponibile".into())),
+                .unwrap_or_else(|| t!("app.connection_unavailable").to_string())),
         }
     }
 
@@ -227,6 +235,7 @@ impl SqlClientApp {
     fn save_workspace(&mut self, ctx: &egui::Context) {
         let mut ws = Workspace {
             dark: self.dark,
+            lang: rust_i18n::locale().to_string(),
             zoom: ctx.zoom_factor(),
             nav_query_closed: self.nav.query_closed,
             nav_conn_closed: self.nav.conn_closed,
@@ -379,9 +388,9 @@ impl SqlClientApp {
             }
             let outcome = if was_cancelled && outcome.is_err() {
                 Err(if forced && manual {
-                    "Query interrotta: il server non ha risposto, connessione chiusa e transazione annullata".to_string()
+                    t!("app.interrupted_forced").to_string()
                 } else {
-                    "Query interrotta: nessuna modifica è stata confermata da questa istruzione".to_string()
+                    t!("app.interrupted_no_commit").to_string()
                 })
             } else {
                 outcome
@@ -430,7 +439,7 @@ impl SqlClientApp {
         let Some(interrupt) = interrupt.filter(|_| !already) else {
             tab.pending = None;
             tab.save_pending = None;
-            tab.status = QueryStatus::Error("Query interrotta: il server non ha risposto".to_string());
+            tab.status = QueryStatus::Error(t!("app.interrupted_no_response").to_string());
             return;
         };
         interrupt(false);
@@ -501,9 +510,7 @@ impl SqlClientApp {
                     // UPDATE/DELETE devono toccare esattamente la riga: altrimenti
                     // è stata cambiata o cancellata da qualcun altro.
                     if !s.starts_with("INSERT") && affected != Some(1) {
-                        return Err(DbError::Query(format!(
-                            "Una riga non esiste più o è cambiata: {s}"
-                        )));
+                        return Err(DbError::Query(t!("app.row_changed", s = s).to_string()));
                     }
                 }
                 Ok(())
@@ -592,7 +599,7 @@ impl SqlClientApp {
                 .and_then(|mut conn| {
                     for (i, s) in stmts.iter().enumerate() {
                         conn.execute_query(s, 0, 1).map_err(|e| {
-                            format!("{e}\n➡ {s}\n({i} di {} istruzioni eseguite)", stmts.len())
+                            format!("{e}\n➡ {s}\n{}", t!("app.stmts_done_of", i = i, total = stmts.len()))
                         })?;
                     }
                     Ok(stmts.len())
@@ -698,7 +705,7 @@ impl SqlClientApp {
                     Ok(r) => Some(r),
                     Err(mpsc::TryRecvError::Empty) => None,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        Some(Err("Il thread di caricamento si è interrotto".to_string()))
+                        Some(Err(t!("app.thread_load").to_string()))
                     }
                 };
                 if let Some(res) = res {
@@ -726,7 +733,7 @@ impl SqlClientApp {
                     Ok(r) => Some(r),
                     Err(mpsc::TryRecvError::Empty) => None,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        Some(Err("Il thread di modifica si è interrotto".to_string()))
+                        Some(Err(t!("app.thread_edit").to_string()))
                     }
                 };
                 if let Some(res) = res {
@@ -740,7 +747,7 @@ impl SqlClientApp {
                     if let Some(schema) = tab.conn.and_then(|c| self.sessions.get(&c)) {
                         schema.clear();
                     }
-                    tab.schema_msg = Some(res.map(|n| format!("{n} istruzioni eseguite")));
+                    tab.schema_msg = Some(res.map(|n| t!("app.stmts_done", n = n).to_string()));
                 }
             }
 
@@ -749,11 +756,11 @@ impl SqlClientApp {
                     Ok(r) => Some(r),
                     Err(mpsc::TryRecvError::Empty) => None,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        Some(Err("Il thread di esportazione si è interrotto".to_string()))
+                        Some(Err(t!("app.thread_export").to_string()))
                     }
                 };
                 if let Some(res) = done {
-                    tab.export_msg = Some(res.map(|n| format!("Esportate {n} righe in {}", job.path.display())));
+                    tab.export_msg = Some(res.map(|n| t!("app.exported", n = n, path = job.path.display().to_string()).to_string()));
                     tab.export = None;
                 }
             }
@@ -763,7 +770,7 @@ impl SqlClientApp {
                     Ok(r) => Some(r),
                     Err(mpsc::TryRecvError::Empty) => None,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        Some(Err("Il thread di salvataggio si è interrotto".to_string()))
+                        Some(Err(t!("app.thread_save").to_string()))
                     }
                 };
                 if let Some(res) = res {
@@ -785,7 +792,7 @@ impl SqlClientApp {
                 Ok(m) => m,
                 Err(mpsc::TryRecvError::Empty) => continue,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    Err("Il thread di esecuzione si è interrotto in modo inatteso".to_string())
+                    Err(t!("app.thread_run").to_string())
                 }
             };
             tab.pending = None;
@@ -951,6 +958,9 @@ fn install_table_font(ctx: &egui::Context) {
 
 /// Fissa il tema scelto, ignorando quello del sistema: con `set_visuals`
 /// da solo vale per il tema attivo, che all'avvio può essere diverso.
+/// Lingue dell'interfaccia: codice (file in `locales/`) e nome nella lingua stessa.
+const LANGUAGES: [(&str, &str); 3] = [("it", "Italiano"), ("en", "English"), ("fr", "Français")];
+
 fn apply_theme(ctx: &egui::Context, dark: bool) {
     ctx.set_theme(if dark {
         egui::ThemePreference::Dark
@@ -959,6 +969,7 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     });
     ctx.set_visuals_of(egui::Theme::Light, dbeaver_visuals(dark));
     ctx.set_visuals_of(egui::Theme::Dark, dbeaver_visuals(dark));
+    ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.1);
 }
 
 /// I tab di query si chiamano come la loro connessione; con più tab sulla
@@ -980,13 +991,13 @@ fn query_tab_labels(tabs: &[QueryTab], store: &Store) -> Vec<String> {
             let name = t
                 .conn
                 .and_then(|c| store.get(c))
-                .map_or("Senza connessione", |c| c.name.as_str());
+                .map_or_else(|| t!("app.no_connection").to_string(), |c| c.name.clone());
             let n = seen.entry(t.conn).or_default();
             *n += 1;
             if total[&t.conn] > 1 {
                 format!("{name} ({n})")
             } else {
-                name.to_string()
+                name
             }
         })
         .collect()
@@ -1012,14 +1023,14 @@ fn status_label(ui: &mut egui::Ui, tab: &QueryTab, has_more: bool) {
         }
         QueryStatus::Running => {
             ui.spinner();
-            ui.label("Esecuzione in corso...");
+            ui.label(t!("app.running"));
         }
         QueryStatus::Success { elapsed_ms } => {
             let shown = tab.result.as_ref().map_or(0, |r| r.rows.len());
             let plus = if has_more { "+" } else { "" };
             let detail = match tab.dml_msg.as_ref().or(tab.result.as_ref().and_then(|r| r.message.as_ref())) {
                 Some(m) => m.clone(),
-                None => format!("{shown}{plus} righe"),
+                None => t!("app.n_rows", n = format!("{shown}{plus}")).to_string(),
             };
             ui.colored_label(palette(ui).ok, format!("OK · {elapsed_ms} ms · {detail}"));
         }
@@ -1111,21 +1122,18 @@ fn show_results(ui: &mut egui::Ui, tab: &mut QueryTab, action: &mut Option<Actio
         ui.separator();
         if let Some(job) = &tab.export {
             ui.spinner();
-            ui.label(format!(
-                "Esportazione: {} righe",
-                job.progress.load(Ordering::Relaxed)
-            ));
-            if ui.button("✖ Annulla").clicked() {
+            ui.label(t!("app.exporting", n = job.progress.load(Ordering::Relaxed)));
+            if ui.button(format!("✖ {}", t!("app.cancel"))).clicked() {
                 *action = Some(Action::CancelExport);
             }
             ui.ctx().request_repaint_after(Duration::from_millis(200));
         } else {
-            ui.menu_button("⬇ Esporta", |ui| {
-                if ui.button("CSV…").on_hover_text("Tutte le righe della query, non solo quelle caricate").clicked() {
+            ui.menu_button(format!("⬇ {}", t!("app.export")), |ui| {
+                if ui.button("CSV…").on_hover_text(t!("app.export_all_tip")).clicked() {
                     *action = Some(Action::Export(crate::export::ExportFormat::Csv));
                     ui.close();
                 }
-                if ui.button("Excel (xlsx)…").on_hover_text("Tutte le righe della query (max 1.048.576)").clicked() {
+                if ui.button("Excel (xlsx)…").on_hover_text(t!("app.export_xlsx_tip")).clicked() {
                     *action = Some(Action::Export(crate::export::ExportFormat::Xlsx));
                     ui.close();
                 }
@@ -1156,7 +1164,7 @@ fn show_results(ui: &mut egui::Ui, tab: &mut QueryTab, action: &mut Option<Actio
                 }
             }
             let plus = if has_more { "+" } else { "" };
-            ui.label(format!("Riga {} di {total}{plus}", cur + 1));
+            ui.label(t!("app.row_of", cur = cur + 1, total = format!("{total}{plus}")));
             tab.selected_row = Some(next);
         }
     });
@@ -1167,8 +1175,8 @@ fn show_results(ui: &mut egui::Ui, tab: &mut QueryTab, action: &mut Option<Actio
             let busy = matches!(tab.status, QueryStatus::Running);
             let n_rows = result.rows.len();
             if ui
-                .add_enabled(!busy, egui::Button::new("Nuova riga"))
-                .on_hover_text("Aggiunge una riga vuota da compilare")
+                .add_enabled(!busy, egui::Button::new(t!("app.new_row")))
+                .on_hover_text(t!("app.new_row_tip"))
                 .clicked()
             {
                 tab.edits.inserted.push(vec![String::new(); result.columns.len()]);
@@ -1177,8 +1185,8 @@ fn show_results(ui: &mut egui::Ui, tab: &mut QueryTab, action: &mut Option<Actio
             }
             let can_delete = !busy && tab.selected_row.is_some();
             if ui
-                .add_enabled(can_delete, egui::Button::new("🗑 Elimina riga"))
-                .on_hover_text("Segna la riga selezionata per l'eliminazione (annullabile prima del salvataggio)")
+                .add_enabled(can_delete, egui::Button::new(format!("🗑 {}", t!("app.delete_row"))))
+                .on_hover_text(t!("app.delete_row_tip_undo"))
                 .clicked()
                 && let Some(sel) = tab.selected_row
             {
@@ -1196,19 +1204,19 @@ fn show_results(ui: &mut egui::Ui, tab: &mut QueryTab, action: &mut Option<Actio
                 *action = Some(Action::SaveEdits);
             }
             if ui
-                .add_enabled(!busy && n > 0, egui::Button::new(format!("💾 Salva ({n})")))
+                .add_enabled(!busy && n > 0, egui::Button::new(format!("💾 {} ({n})", t!("app.save"))))
                 .clicked()
             {
                 *action = Some(Action::SaveEdits);
             }
             if ui
-                .add_enabled(n > 0, egui::Button::new("✖ Annulla modifiche"))
+                .add_enabled(n > 0, egui::Button::new(format!("✖ {}", t!("app.cancel_edits"))))
                 .clicked()
             {
                 tab.edits = Edits::default();
                 tab.editing = None;
             }
-            ui.weak("Frecce/Tab per muoversi · Invio, F2 o scrivi per modificare · Maiusc+Invio apre il valore · Canc elimina riga · Cmd/Ctrl+S salva");
+            ui.weak("(?)").on_hover_text(t!("app.keys_hint_save"));
         });
     }
 
@@ -1256,7 +1264,7 @@ fn show_results(ui: &mut egui::Ui, tab: &mut QueryTab, action: &mut Option<Actio
             result,
             editable.then_some(&tab.edits),
             None,
-            format!("{} · riga {}", result.columns[c], r + 1),
+            format!("{} · {}", result.columns[c], t!("app.row_n", n = r + 1)),
             r,
             c,
         );
@@ -1301,10 +1309,24 @@ impl eframe::App for SqlClientApp {
                 // Prima i controlli a destra, poi i tab nello spazio rimasto
                 // (con scroll orizzontale) così non finiscono sotto i bottoni.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if self.dark { "☀ Chiaro" } else { "🌙 Scuro" };
-                    if ui.button(label).clicked() {
+                    let (icon, hint) = if self.dark {
+                        ("☀", t!("theme_light"))
+                    } else {
+                        ("🌙", t!("theme_dark"))
+                    };
+                    if ui.button(icon).on_hover_text(hint).clicked() {
                         toggle_theme = true;
                     }
+                    ui.menu_button(format!("🌐 {}", rust_i18n::locale().to_uppercase()), |ui| {
+                        for (code, name) in LANGUAGES {
+                            if ui.selectable_label(*rust_i18n::locale() == *code, name).clicked() {
+                                rust_i18n::set_locale(code);
+                                ui.close();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(t!("language"));
                     ui.menu_button("⏷", |ui| {
                         for (i, label) in labels.iter().enumerate() {
                             if ui.selectable_label(i == active, label).clicked() {
@@ -1314,7 +1336,7 @@ impl eframe::App for SqlClientApp {
                         }
                     })
                     .response
-                    .on_hover_text("Elenco dei tab");
+                    .on_hover_text(t!("tab_list"));
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         egui::ScrollArea::horizontal()
                             .id_salt("tab_strip")
@@ -1511,36 +1533,34 @@ impl eframe::App for SqlClientApp {
                     ui.horizontal_wrapped(|ui| {
                         if running {
                             if stop_button(ui, started)
-                                .on_hover_text("Annulla l'istruzione in corso: il database la annulla per intero (rollback)")
+                                .on_hover_text(t!("app.cancel_tip"))
                                 .clicked()
                             {
                                 action = Some(Action::Cancel);
                             }
                         } else if ui
-                            .button("▶ Esegui")
-                            .on_hover_text(
-                                "Esegue lo statement sotto il cursore o la selezione (Cmd/Ctrl+Invio)",
-                            )
+                            .button(format!("▶ {}", t!("app.run")))
+                            .on_hover_text(t!("app.run_tip"))
                             .clicked()
                         {
                             run = true;
                         }
                         if ui
-                            .add_enabled(!running, egui::Button::new("Piano"))
-                            .on_hover_text("Mostra il piano di esecuzione dello statement sotto il cursore o la selezione")
+                            .add_enabled(!running, egui::Button::new(t!("app.plan")))
+                            .on_hover_text(t!("app.plan_tip"))
                             .clicked()
                         {
                             explain = true;
                         }
                         ui.separator();
                         if ui
-                            .button("Formatta")
-                            .on_hover_text("Formatta l'SQL (selezione o tutto il testo) (Cmd/Ctrl+Maiusc+F)")
+                            .button(t!("app.format"))
+                            .on_hover_text(t!("app.format_tip"))
                             .clicked()
                         {
                             do_format = true;
                         }
-                        if ui.button("Cerca").on_hover_text("Cerca nel testo (Cmd/Ctrl+F)").clicked() {
+                        if ui.button(t!("app.find")).on_hover_text(t!("app.find_tip")).clicked() {
                             tab.find.open = true;
                             tab.find.focus = true;
                         }
@@ -1551,9 +1571,9 @@ impl eframe::App for SqlClientApp {
                         if ui
                             .add_enabled(
                                 !running && !dirty,
-                                egui::Checkbox::new(&mut manual, "Transazione manuale"),
+                                egui::Checkbox::new(&mut manual, t!("app.manual_tx")),
                             )
-                            .on_hover_text("Disattiva l'auto-commit: conferma o annulla con Commit/Rollback")
+                            .on_hover_text(t!("app.manual_tx_tip"))
                             .changed()
                         {
                             action = Some(Action::SetManualTx(manual));
@@ -1575,7 +1595,7 @@ impl eframe::App for SqlClientApp {
                             }
                             if ui
                                 .add_enabled(!running && dirty, egui::Button::new("↩ Rollback"))
-                                .on_hover_text("Annulla le modifiche non confermate")
+                                .on_hover_text(t!("app.rollback_tip"))
                                 .clicked()
                             {
                                 action = Some(Action::Rollback);
@@ -1593,7 +1613,7 @@ impl eframe::App for SqlClientApp {
                     };
                     if tab.find.open {
                         ui.horizontal(|ui| {
-                            ui.label("Cerca:");
+                            ui.label(t!("app.find_label"));
                             let r = ui.add(
                                 egui::TextEdit::singleline(&mut tab.find.text).desired_width(220.0),
                             );
@@ -1607,23 +1627,23 @@ impl eframe::App for SqlClientApp {
                                 let back = ui.input(|i| i.modifiers.shift);
                                 do_find = Some(back);
                             }
-                            if ui.button("⏶").on_hover_text("Precedente (Cmd/Ctrl+Maiusc+G)").clicked() {
+                            if ui.button("⏶").on_hover_text(t!("app.find_prev")).clicked() {
                                 do_find = Some(true);
                             }
-                            if ui.button("⏷").on_hover_text("Successivo (Invio, Cmd/Ctrl+G, F3)").clicked() {
+                            if ui.button("⏷").on_hover_text(t!("app.find_next")).clicked() {
                                 do_find = Some(false);
                             }
                             ui.checkbox(&mut tab.find.match_case, "Aa")
-                                .on_hover_text("Distingui maiuscole/minuscole");
+                                .on_hover_text(t!("app.match_case"));
                             if matches.is_empty() {
                                 if !tab.find.text.is_empty() {
-                                    ui.colored_label(palette(ui).error, "Nessun risultato");
+                                    ui.colored_label(palette(ui).error, t!("app.no_results"));
                                 }
                             } else {
                                 let current = matches.iter().position(|&m| Some(m) == tab.selection);
                                 ui.label(match current {
-                                    Some(i) => format!("{} di {}", i + 1, matches.len()),
-                                    None => format!("{} risultati", matches.len()),
+                                    Some(i) => t!("app.match_of", i = i + 1, total = matches.len()).to_string(),
+                                    None => t!("app.n_results", n = matches.len()).to_string(),
                                 });
                             }
                             if ui.button("✖").clicked() {
@@ -1801,13 +1821,13 @@ impl eframe::App for SqlClientApp {
                                 ui.selectable_value(&mut tab.section, sec, sec.label());
                             }
                         } else {
-                            ui.label("Sorgente");
+                            ui.label(t!("app.source"));
                         }
                         if running {
                             if stop_button(ui, started).clicked() {
                                 action = Some(Action::Cancel);
                             }
-                        } else if ui.button("⟳ Ricarica").clicked() {
+                        } else if ui.button(format!("⟳ {}", t!("app.reload"))).clicked() {
                             reload = true;
                         }
                         if tab.section == Section::Data {
@@ -1844,7 +1864,7 @@ impl eframe::App for SqlClientApp {
                     if tab.schema_pending.is_some() {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Modifica della struttura in corso...");
+                            ui.label(t!("app.schema_editing"));
                         });
                     }
 
@@ -1891,7 +1911,7 @@ impl eframe::App for SqlClientApp {
                                     }
                                 }
                                 Some(Ok(r)) if r.rows.is_empty() => {
-                                    ui.weak("Nessun elemento");
+                                    ui.weak(t!("app.no_items"));
                                 }
                                 Some(Ok(r)) => {
                                     let mut open_cell = None;
@@ -1913,10 +1933,10 @@ impl eframe::App for SqlClientApp {
                             }
                             Some(Ok(text)) => {
                                 ui.horizontal(|ui| {
-                                    if ui.button("Copia").clicked() {
+                                    if ui.button(t!("app.copy")).clicked() {
                                         ui.ctx().copy_text(text.clone());
                                     }
-                                    ui.weak(format!("{} righe", text.lines().count()));
+                                    ui.weak(t!("app.n_rows", n = text.lines().count()));
                                 });
                                 let row_h = ui.fonts_mut(|f| {
                                     f.row_height(&egui::FontId::monospace(FONT_SIZE))
@@ -2028,7 +2048,7 @@ fn stop_button(ui: &mut egui::Ui, started: Instant) -> egui::Response {
     };
     ui.ctx().request_repaint_after(Duration::from_millis(500));
     ui.add(
-        egui::Button::new(egui::RichText::new(format!("⏹ Interrompi {time}")).color(egui::Color32::WHITE).strong())
+        egui::Button::new(egui::RichText::new(format!("⏹ {} {time}", t!("app.stop"))).color(egui::Color32::WHITE).strong())
             .fill(egui::Color32::from_rgb(200, 40, 40)),
     )
 }
@@ -2079,16 +2099,16 @@ fn schema_section_ui(
     ui.horizontal(|ui| {
         if schema_edit::insertable(section)
             && ui
-                .add_enabled(!saving, egui::Button::new("Nuova riga"))
-                .on_hover_text("Aggiunge una riga da compilare")
+                .add_enabled(!saving, egui::Button::new(t!("app.new_row")))
+                .on_hover_text(t!("app.new_row_tip_short"))
                 .clicked()
         {
             state.edits.inserted.push(vec![String::new(); r.columns.len()]);
             state.selected_row = Some(n_rows + state.edits.inserted.len() - 1);
         }
         if ui
-            .add_enabled(!saving && state.selected_row.is_some(), egui::Button::new("🗑 Elimina riga"))
-            .on_hover_text("Segna la riga selezionata per l'eliminazione")
+            .add_enabled(!saving && state.selected_row.is_some(), egui::Button::new(format!("🗑 {}", t!("app.delete_row"))))
+            .on_hover_text(t!("app.delete_row_tip"))
             .clicked()
             && let Some(sel) = state.selected_row
         {
@@ -2103,22 +2123,22 @@ fn schema_section_ui(
         }
         let shortcut = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
         if ui
-            .add_enabled(can_save, egui::Button::new(format!("💾 Salva ({n})")))
+            .add_enabled(can_save, egui::Button::new(format!("💾 {} ({n})", t!("app.save"))))
             .clicked()
             || (shortcut && can_save)
         {
             *action = Some(Action::SaveSchema(section));
         }
-        if ui.add_enabled(n > 0, egui::Button::new("✖ Annulla modifiche")).clicked() {
+        if ui.add_enabled(n > 0, egui::Button::new(format!("✖ {}", t!("app.cancel_edits")))).clicked() {
             state.edits = Edits::default();
             state.editing = None;
         }
-        ui.weak("Frecce/Tab per muoversi · Invio, F2 o scrivi per modificare · Maiusc+Invio apre il valore · Canc elimina riga");
+        ui.weak("(?)").on_hover_text(t!("app.keys_hint"));
     });
 
     match &script {
         Ok(s) if !s.is_empty() => {
-            egui::CollapsingHeader::new(format!("SQL da eseguire ({})", s.len()))
+            egui::CollapsingHeader::new(t!("app.sql_to_run", n = s.len()))
                 .default_open(true)
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical().max_height(90.0).show(ui, |ui| {

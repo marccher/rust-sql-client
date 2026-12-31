@@ -1,6 +1,7 @@
 //! Esportazione dei risultati in CSV ed Excel (xlsx). La query viene
 //! rieseguita a pagine e scritta subito su file: la memoria resta costante
 //! (anche per l'xlsx grazie alla modalità `constant_memory` della libreria).
+use rust_i18n::t;
 
 use crate::db::pool::ConnectionPool;
 use crate::db::{CellValue, DbConnection};
@@ -106,9 +107,7 @@ impl Sink {
             }
             Sink::Xlsx { wb, ws_row } => {
                 if *ws_row as usize >= XLSX_MAX_ROWS {
-                    return Err(format!(
-                        "Excel supporta al massimo {XLSX_MAX_ROWS} righe: usa il formato CSV"
-                    ));
+                    return Err(t!("export.xlsx_max_rows", max = XLSX_MAX_ROWS).to_string());
                 }
                 let r = *ws_row;
                 let ws = Sink::sheet(wb)?;
@@ -157,13 +156,13 @@ fn run(
     let mut header_done = false;
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return Err("Esportazione annullata".into());
+            return Err(t!("export.cancelled").to_string());
         }
         let page = conn
             .execute_query(sql, offset, EXPORT_PAGE)
             .map_err(|e| e.to_string())?;
         if page.message.is_some() {
-            return Err("La query non restituisce righe da esportare".into());
+            return Err(t!("export.no_rows").to_string());
         }
         if !header_done {
             sink.header(&page.columns)?;

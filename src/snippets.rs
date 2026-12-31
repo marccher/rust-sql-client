@@ -1,3 +1,4 @@
+use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -124,20 +125,20 @@ impl Dialog {
     pub fn show(&mut self, ctx: &egui::Context, snippets: &mut Snippets) -> bool {
         let is_query = matches!(self.target, Target::NewQuery(_) | Target::EditQuery(..));
         let title = match self.target {
-            Target::NewFolder(_) => "Nuova cartella",
-            Target::RenameFolder(_) => "Rinomina cartella",
-            Target::NewQuery(_) => "Nuova query",
-            Target::EditQuery(..) => "Modifica query",
+            Target::NewFolder(_) => t!("snippets.new_folder"),
+            Target::RenameFolder(_) => t!("snippets.rename_folder"),
+            Target::NewQuery(_) => t!("snippets.new_query"),
+            Target::EditQuery(..) => t!("snippets.edit_query"),
         };
         let mut close = false;
         let mut save = false;
         egui::Modal::new(egui::Id::new("snippet_dialog")).show(ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() * 0.8).min(1100.0));
                 ui.heading(title);
-                ui.label(if is_query { "Titolo" } else { "Nome" });
+                ui.label(if is_query { t!("snippets.title") } else { t!("snippets.name") });
                 ui.add(egui::TextEdit::singleline(&mut self.snippet.title).desired_width(f32::INFINITY));
                 if is_query {
-                    ui.label("Descrizione");
+                    ui.label(t!("snippets.description"));
                     ui.add(egui::TextEdit::singleline(&mut self.snippet.description).desired_width(f32::INFINITY));
                     ui.label("SQL");
                     let mut no_wrap = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
@@ -157,8 +158,8 @@ impl Dialog {
                 }
                 let valid = !self.snippet.title.trim().is_empty() && (!is_query || !self.snippet.sql.trim().is_empty());
                 ui.horizontal(|ui| {
-                    save = ui.add_enabled(valid, egui::Button::new("Salva")).clicked();
-                    close = ui.button("Annulla").clicked();
+                    save = ui.add_enabled(valid, egui::Button::new(t!("snippets.save"))).clicked();
+                    close = ui.button(t!("snippets.cancel")).clicked();
                 });
             });
         if save {

@@ -1,3 +1,4 @@
+use rust_i18n::t;
 use crate::schema::Schema;
 use crate::sql_split;
 use std::collections::BTreeSet;
@@ -385,7 +386,7 @@ pub fn candidates(
 
     match &a.target {
         Target::Tables => match schema.tables(ctx) {
-            Some(t) => add_tables(&mut items, &t, "tabella"),
+            Some(t) => add_tables(&mut items, &t, &t!("completion.table")),
             None => loading = true,
         },
         Target::Columns(r) => add_columns(&mut items, r, false, &mut loading),
@@ -410,7 +411,7 @@ pub fn candidates(
                 add_columns(&mut items, r, refs.len() > 1, &mut loading);
             }
             match schema.tables(ctx) {
-                Some(t) => add_tables(&mut items, &t, "tabella"),
+                Some(t) => add_tables(&mut items, &t, &t!("completion.table")),
                 None => loading = true,
             }
             if !a.prefix.is_empty() {

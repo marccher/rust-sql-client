@@ -2,6 +2,7 @@ use super::{ConnectionConfig, DbConnection, DbError};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+use rust_i18n::t;
 
 type Factory =
     Box<dyn Fn(&ConnectionConfig) -> Result<Box<dyn DbConnection>, DbError> + Send + Sync>;
@@ -166,7 +167,7 @@ impl ConnectionPool {
             let now = Instant::now();
             if now >= deadline {
                 return Err(DbError::Connection(
-                    "Timeout in attesa di una connessione libera dal pool".into(),
+                    t!("pool.timeout").to_string(),
                 ));
             }
             let (guard, _) = self.condvar.wait_timeout(st, deadline - now).unwrap();

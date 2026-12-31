@@ -1,5 +1,6 @@
 use crate::db::ConnectionConfig;
 use serde::{Deserialize, Serialize};
+use rust_i18n::t;
 use crate::tree::{Dragged, Folder};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -111,7 +112,7 @@ impl Store {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let path = store_path().ok_or("Cartella di configurazione non trovata")?;
+        let path = store_path().ok_or_else(|| t!("connections.no_config_dir").to_string())?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
@@ -224,7 +225,7 @@ pub fn delete_password(id: u64) -> Result<(), String> {
 
 fn config_dir() -> Result<PathBuf, String> {
     let dir = dirs::config_dir()
-        .ok_or("Cartella di configurazione non trovata")?
+        .ok_or_else(|| t!("connections.no_config_dir").to_string())?
         .join("rust-sql-client");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
@@ -288,11 +289,11 @@ fn file_get(id: u64) -> Result<String, String> {
     let Some(blob) = read_credentials().remove(&id.to_string()) else {
         return Ok(String::new());
     };
-    let data = hex_decode(&blob).filter(|d| d.len() > 12).ok_or("Credenziali non valide")?;
+    let data = hex_decode(&blob).filter(|d| d.len() > 12).ok_or_else(|| t!("connections.invalid_credentials").to_string())?;
     let cipher = aes_gcm::Aes256Gcm::new((&load_key()?).into());
     let plain = cipher
         .decrypt(aes_gcm::Nonce::from_slice(&data[..12]), &data[12..])
-        .map_err(|_| "Impossibile decifrare la password: reinseriscila nella connessione")?;
+        .map_err(|_| t!("connections.decrypt_failed").to_string())?;
     String::from_utf8(plain).map_err(|e| e.to_string())
 }
 
@@ -304,7 +305,7 @@ fn file_set(id: u64, password: &str) -> Result<(), String> {
     data.extend(
         cipher
             .encrypt(&nonce, password.as_bytes())
-            .map_err(|_| "Cifratura fallita")?,
+            .map_err(|_| t!("connections.encrypt_failed").to_string())?,
     );
     let mut creds = read_credentials();
     creds.insert(id.to_string(), hex_encode(&data));
@@ -327,20 +328,20 @@ fn keyring_get(id: u64) -> Result<String, String> {
     match entry(id)?.get_password() {
         Ok(p) => Ok(p),
         Err(keyring::Error::NoEntry) => Ok(String::new()),
-        Err(e) => Err(format!("Portachiavi: {e}")),
+        Err(e) => Err(t!("connections.keychain", err = e).to_string()),
     }
 }
 
 fn keyring_set(id: u64, password: &str) -> Result<(), String> {
     entry(id)?
         .set_password(password)
-        .map_err(|e| format!("Portachiavi: {e}"))
+        .map_err(|e| t!("connections.keychain", err = e).to_string())
 }
 
 fn keyring_delete(id: u64) -> Result<(), String> {
     match entry(id)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(format!("Portachiavi: {e}")),
+        Err(e) => Err(t!("connections.keychain", err = e).to_string()),
     }
 }
 

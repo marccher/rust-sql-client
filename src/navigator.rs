@@ -3,6 +3,7 @@ use crate::schema::{Loaded, Schema};
 use crate::snippets::{Snippet, Snippets, Target};
 use crate::tree::{Dragged, Folder};
 use egui::containers::collapsing_header::CollapsingState;
+use rust_i18n::t;
 use std::collections::HashMap;
 
 pub enum NavAction {
@@ -69,17 +70,17 @@ pub struct NavState {
     pub folder_dialog: Option<(FolderDlg, String)>,
 }
 
-/// (tipo Oracle, etichetta, icona)
+/// (tipo Oracle, chiave i18n dell'etichetta, icona)
 pub const CATEGORIES: &[(&str, &str, &str)] = &[
-    ("TABLE", "Tabelle", "■"),
-    ("VIEW", "Viste", "👓"),
-    ("MATERIALIZED VIEW", "Viste materializzate", "📊"),
-    ("SEQUENCE", "Sequenze", "№"),
-    ("FUNCTION", "Funzioni", "ƒ"),
-    ("PROCEDURE", "Procedure", "⚙"),
-    ("PACKAGE", "Package", "▣"),
-    ("TRIGGER", "Trigger", "⚡"),
-    ("TYPE", "Tipi", "T"),
+    ("TABLE", "navigator.cat.table", "■"),
+    ("VIEW", "navigator.cat.view", "👓"),
+    ("MATERIALIZED VIEW", "navigator.cat.matview", "📊"),
+    ("SEQUENCE", "navigator.cat.sequence", "№"),
+    ("FUNCTION", "navigator.cat.function", "ƒ"),
+    ("PROCEDURE", "navigator.cat.procedure", "⚙"),
+    ("PACKAGE", "navigator.cat.package", "▣"),
+    ("TRIGGER", "navigator.cat.trigger", "⚡"),
+    ("TYPE", "navigator.cat.type", "T"),
 ];
 
 const HEADER_H: f32 = 26.0;
@@ -138,15 +139,15 @@ fn folder_dialog(ctx: &egui::Context, nav: &mut NavState, actions: &mut Vec<NavA
     let (mut save, mut cancel) = (false, false);
     egui::Modal::new(egui::Id::new("conn_folder_dialog")).show(ctx, |ui| {
         ui.heading(match target {
-            FolderDlg::New(_) => "Nuova cartella",
-            FolderDlg::Rename(_) => "Rinomina cartella",
+            FolderDlg::New(_) => t!("navigator.new_folder"),
+            FolderDlg::Rename(_) => t!("navigator.rename_folder"),
         });
         let r = ui.add(egui::TextEdit::singleline(name));
         let valid = !name.trim().is_empty();
         ui.horizontal(|ui| {
-            save = ui.add_enabled(valid, egui::Button::new("Salva")).clicked()
+            save = ui.add_enabled(valid, egui::Button::new(t!("navigator.save"))).clicked()
                 || (valid && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-            cancel = ui.button("Annulla").clicked();
+            cancel = ui.button(t!("navigator.cancel")).clicked();
         });
     });
     if save {
@@ -196,14 +197,14 @@ fn section_title(ui: &mut egui::Ui, title: &str, closed: &mut bool) {
 fn query_section(ui: &mut egui::Ui, snippets: &Snippets, nav: &mut NavState, actions: &mut Vec<NavAction>) {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if plus_button(ui).on_hover_text("Nuova query").clicked() {
+            if plus_button(ui).on_hover_text(t!("navigator.new_query")).clicked() {
                 actions.push(NavAction::SnippetDialog(Target::NewQuery(vec![])));
             }
-            if ui.small_button("📁").on_hover_text("Nuova cartella").clicked() {
+            if ui.small_button("📁").on_hover_text(t!("navigator.new_folder")).clicked() {
                 actions.push(NavAction::SnippetDialog(Target::NewFolder(vec![])));
             }
             undo_button(ui, Kind::Query, !snippets.undo.is_empty(), actions);
-            section_title(ui, "Query", &mut nav.query_closed);
+            section_title(ui, &t!("navigator.queries"), &mut nav.query_closed);
         });
     });
     if nav.query_closed {
@@ -211,7 +212,7 @@ fn query_section(ui: &mut egui::Ui, snippets: &Snippets, nav: &mut NavState, act
     }
     ui.add(
         egui::TextEdit::singleline(&mut nav.query_filter)
-            .hint_text("Filtro query…")
+            .hint_text(t!("navigator.query_filter_hint"))
             .desired_width(f32::INFINITY),
     );
     ui.separator();
@@ -239,7 +240,7 @@ fn query_section(ui: &mut egui::Ui, snippets: &Snippets, nav: &mut NavState, act
 }
 
 fn undo_button(ui: &mut egui::Ui, kind: Kind, can_undo: bool, actions: &mut Vec<NavAction>) {
-    if can_undo && ui.small_button("Annulla").on_hover_text("Annulla l'ultimo spostamento").clicked() {
+    if can_undo && ui.small_button(t!("navigator.undo")).on_hover_text(t!("navigator.undo_hint")).clicked() {
         actions.push(NavAction::Undo(kind));
     }
 }
@@ -249,7 +250,7 @@ fn root_target(ui: &mut egui::Ui, kind: Kind, actions: &mut Vec<NavAction>) {
     if !egui::DragAndDrop::payload::<Moving>(ui.ctx()).is_some_and(|m| m.kind == kind) {
         return;
     }
-    let r = ui.add(egui::Button::new("⤒ Sposta in cima (radice)").frame(false));
+    let r = ui.add(egui::Button::new(t!("navigator.move_to_root")).frame(false));
     if r.dnd_hover_payload::<Moving>().is_some() {
         highlight(ui, r.rect);
     }
@@ -278,19 +279,19 @@ fn connections_section(
     let ctx = ui.ctx().clone();
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if plus_button(ui).on_hover_text("Nuova connessione").clicked() {
+            if plus_button(ui).on_hover_text(t!("navigator.new_connection")).clicked() {
                 actions.push(NavAction::NewConnection);
             }
-            if ui.small_button("📁").on_hover_text("Nuova cartella").clicked() {
+            if ui.small_button("📁").on_hover_text(t!("navigator.new_folder")).clicked() {
                 actions.push(NavAction::ConnFolderDialog(FolderDlg::New(vec![])));
             }
             undo_button(ui, Kind::Conn, !store.undo.is_empty(), actions);
             if let Some(id) = nav.selected_conn
-                && ui.small_button("SQL").on_hover_text("Nuovo editor SQL").clicked()
+                && ui.small_button("SQL").on_hover_text(t!("navigator.new_sql_editor")).clicked()
             {
                 actions.push(NavAction::NewEditor(id, None));
             }
-            section_title(ui, "Connessioni", &mut nav.conn_closed);
+            section_title(ui, &t!("navigator.connections"), &mut nav.conn_closed);
         });
     });
     if nav.conn_closed {
@@ -298,9 +299,9 @@ fn connections_section(
     }
     ui.horizontal(|ui| {
         let w = ui.available_width() - ui.spacing().interact_size.y - ui.spacing().item_spacing.x;
-        ui.add(egui::TextEdit::singleline(&mut nav.filter).hint_text("Filtro oggetti…").desired_width(w));
+        ui.add(egui::TextEdit::singleline(&mut nav.filter).hint_text(t!("navigator.object_filter_hint")).desired_width(w));
         ui.toggle_value(&mut nav.only_filled, "#")
-            .on_hover_text("Solo tabelle con più di 1 record (da statistiche del database)");
+            .on_hover_text(t!("navigator.only_filled_hint"));
     });
     ui.separator();
     let filter = nav.filter.trim().to_uppercase();
@@ -312,7 +313,7 @@ fn connections_section(
         // Niente a-capo: i nomi lunghi si leggono con lo scroll orizzontale.
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         if store.connections.is_empty() {
-            ui.weak("Nessuna connessione. Usa + per crearne una.");
+            ui.weak(t!("navigator.no_connections"));
         }
         root_target(ui, Kind::Conn, actions);
         let mut item_ui = |ui: &mut egui::Ui, actions: &mut Vec<NavAction>, _path: &[usize], _i: usize, id: &u64| {
@@ -333,7 +334,7 @@ fn connections_section(
                 |ui| {
                     if let Some(err) = errors.get(&id) {
                         ui.colored_label(crate::view::palette(ui).error, err.as_str());
-                        if ui.button("Riprova").clicked() {
+                        if ui.button(t!("navigator.retry")).clicked() {
                             actions.push(NavAction::Connect(id));
                         }
                         return;
@@ -349,7 +350,7 @@ fn connections_section(
                         .default_open(true)
                         .show(ui, |ui| {
                             for (ty, label, icon) in CATEGORIES {
-                                category(ui, &ctx, id, schema, ty, label, icon, &filter, only_filled, actions);
+                                category(ui, &ctx, id, schema, ty, &t!(*label), icon, &filter, only_filled, actions);
                             }
                         });
                 },
@@ -360,16 +361,16 @@ fn connections_section(
                 actions.push(NavAction::Select(id));
             }
             header.context_menu(|ui| {
-                if ui.button("Nuovo editor SQL").clicked() {
+                if ui.button(t!("navigator.new_sql_editor")).clicked() {
                     actions.push(NavAction::NewEditor(id, None));
                     ui.close();
                 }
-                if ui.button("Aggiorna").clicked() {
+                if ui.button(t!("navigator.refresh")).clicked() {
                     actions.push(NavAction::Refresh(id));
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Modifica connessione…").clicked() {
+                if ui.button(t!("navigator.edit_connection")).clicked() {
                     actions.push(NavAction::EditConnection(id));
                     ui.close();
                 }
@@ -380,15 +381,15 @@ fn connections_section(
             header
         };
         let mut menu = |ui: &mut egui::Ui, actions: &mut Vec<NavAction>, path: &[usize]| {
-            if ui.button("Nuova cartella…").clicked() {
+            if ui.button(t!("navigator.new_folder_dots")).clicked() {
                 actions.push(NavAction::ConnFolderDialog(FolderDlg::New(path.to_vec())));
                 ui.close();
             }
-            if ui.button("Rinomina…").clicked() {
+            if ui.button(t!("navigator.rename")).clicked() {
                 actions.push(NavAction::ConnFolderDialog(FolderDlg::Rename(path.to_vec())));
                 ui.close();
             }
-            if ui.button("Elimina cartella").clicked() {
+            if ui.button(t!("navigator.delete_folder")).clicked() {
                 actions.push(NavAction::ConnFolderDelete(path.to_vec()));
                 ui.close();
             }
@@ -468,7 +469,7 @@ fn category(
             Loaded::Loading => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.weak("Caricamento…");
+                    ui.weak(t!("navigator.loading"));
                 });
             }
             Loaded::Failed(e) => {
@@ -476,7 +477,7 @@ fn category(
             }
             Loaded::Ready(names) => {
                 if names.is_empty() {
-                    ui.weak("(vuoto)");
+                    ui.weak(t!("navigator.empty"));
                 }
                 for name in names.iter().filter(|n| keep(n)) {
                     let resp = ui.selectable_label(false, crate::view::icon_text(ui, icon, name));
@@ -488,7 +489,7 @@ fn category(
                         });
                     }
                     resp.context_menu(|ui| {
-                        if ui.button("Apri").clicked() {
+                        if ui.button(t!("navigator.open")).clicked() {
                             actions.push(NavAction::OpenObject {
                                 conn,
                                 object_type: ty,
@@ -497,7 +498,7 @@ fn category(
                             ui.close();
                         }
                         if matches!(ty, "TABLE" | "VIEW" | "MATERIALIZED VIEW")
-                            && ui.button("SELECT * in un editor").clicked()
+                            && ui.button(t!("navigator.select_in_editor")).clicked()
                         {
                             let q = name.replace('"', "\"\"");
                             actions.push(NavAction::NewEditor(
@@ -506,7 +507,7 @@ fn category(
                             ));
                             ui.close();
                         }
-                        if ui.button("Copia nome").clicked() {
+                        if ui.button(t!("navigator.copy_name")).clicked() {
                             ui.ctx().copy_text(name.clone());
                             ui.close();
                         }
@@ -625,20 +626,20 @@ fn drop_on(ui: &egui::Ui, r: &egui::Response, kind: Kind, to: &[usize], actions:
 }
 
 fn snippet_folder_menu(ui: &mut egui::Ui, actions: &mut Vec<NavAction>, path: &[usize]) {
-    if ui.button("Nuova query…").clicked() {
+    if ui.button(t!("navigator.new_query_dots")).clicked() {
         actions.push(NavAction::SnippetDialog(Target::NewQuery(path.to_vec())));
         ui.close();
     }
-    if ui.button("Nuova cartella…").clicked() {
+    if ui.button(t!("navigator.new_folder_dots")).clicked() {
         actions.push(NavAction::SnippetDialog(Target::NewFolder(path.to_vec())));
         ui.close();
     }
     ui.separator();
-    if ui.button("Rinomina…").clicked() {
+    if ui.button(t!("navigator.rename")).clicked() {
         actions.push(NavAction::SnippetDialog(Target::RenameFolder(path.to_vec())));
         ui.close();
     }
-    if ui.button("Elimina cartella").clicked() {
+    if ui.button(t!("navigator.delete_folder")).clicked() {
         actions.push(NavAction::SnippetDelete(path.to_vec(), None));
         ui.close();
     }
@@ -659,21 +660,21 @@ fn snippet_ui(ui: &mut egui::Ui, actions: &mut Vec<NavAction>, path: &[usize], i
                 .show(ui, |ui| {
                     ui.label(egui::RichText::new(preview).monospace().size(11.0).color(ui.visuals().strong_text_color()));
                 });
-            ui.weak("Doppio click: inserisci nell'editor");
+            ui.weak(t!("navigator.double_click_hint"));
         });
     if r.double_clicked() {
         actions.push(NavAction::InsertSql(q.sql.clone()));
     }
     r.context_menu(|ui| {
-        if ui.button("Inserisci nell'editor").clicked() {
+        if ui.button(t!("navigator.insert_in_editor")).clicked() {
             actions.push(NavAction::InsertSql(q.sql.clone()));
             ui.close();
         }
-        if ui.button("Modifica…").clicked() {
+        if ui.button(t!("navigator.edit_dots")).clicked() {
             actions.push(NavAction::SnippetDialog(Target::EditQuery(path.to_vec(), i)));
             ui.close();
         }
-        if ui.button("Elimina").clicked() {
+        if ui.button(t!("navigator.delete")).clicked() {
             actions.push(NavAction::SnippetDelete(path.to_vec(), Some(i)));
             ui.close();
         }
