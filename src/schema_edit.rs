@@ -2,6 +2,7 @@
 //! Foreign keys, Indici e Trigger: le modifiche alla griglia diventano DDL.
 
 use crate::db::QueryResult;
+use rust_i18n::t;
 use crate::edit::{Edits, current_text};
 use crate::tab::Section;
 
@@ -51,7 +52,7 @@ fn state_stmt(text: &str, enable: String, disable: String) -> Result<String, Str
     } else if t.starts_with("DISABLE") {
         Ok(disable)
     } else {
-        Err(format!("Stato non valido «{text}»: usa ENABLED o DISABLED"))
+        Err(t!("schema_edit.invalid_state", text = text).to_string())
     }
 }
 
@@ -84,7 +85,7 @@ pub fn build(
                 let old = orig(r, 1);
                 let name = if changed(r, 1) { cur(r, 1) } else { old.clone() };
                 if name.trim().is_empty() {
-                    return Err("Il nome della colonna non può essere vuoto".into());
+                    return Err(t!("schema_edit.empty_column_name").to_string());
                 }
                 if changed(r, 1) {
                     renames.push(format!("ALTER TABLE {t} RENAME COLUMN {} TO {}", q(&old), q(&name)));
@@ -96,7 +97,7 @@ pub fn build(
                     let nn = match cur(r, 3).trim().to_uppercase().as_str() {
                         "N" | "NO" => "NOT NULL",
                         "Y" | "YES" | "" => "NULL",
-                        v => return Err(format!("Nullable non valido «{v}»: usa Y o N")),
+                        v => return Err(t!("schema_edit.invalid_nullable", v = v).to_string()),
                     };
                     alters.push(format!("ALTER TABLE {t} MODIFY ({} {nn})", q(&name)));
                 }
@@ -112,7 +113,7 @@ pub fn build(
                 let old = orig(r, 0);
                 let name = if changed(r, 0) { cur(r, 0) } else { old.clone() };
                 if name.trim().is_empty() {
-                    return Err("Il nome del vincolo non può essere vuoto".into());
+                    return Err(t!("schema_edit.empty_constraint_name").to_string());
                 }
                 if changed(r, 0) {
                     renames.push(format!(
@@ -134,7 +135,7 @@ pub fn build(
                 if changed(r, 0) {
                     let name = cur(r, 0);
                     if name.trim().is_empty() {
-                        return Err("Il nome dell'indice non può essere vuoto".into());
+                        return Err(t!("schema_edit.empty_index_name").to_string());
                     }
                     renames.push(format!("ALTER INDEX {} RENAME TO {}", q(&orig(r, 0)), q(&name)));
                 }
@@ -177,7 +178,7 @@ pub fn build(
         match section {
             Section::Columns => {
                 if v(1).is_empty() || v(2).is_empty() {
-                    return Err("Nuova colonna: nome e tipo sono obbligatori".into());
+                    return Err(t!("schema_edit.new_column_required").to_string());
                 }
                 let nn = if matches!(v(3).to_uppercase().as_str(), "N" | "NO") { " NOT NULL" } else { "" };
                 adds.push(format!("ALTER TABLE {t} ADD ({} {}{nn})", q(&v(1)), v(2)));
@@ -192,18 +193,18 @@ pub fn build(
             Section::Constraints => {
                 let ty = v(1).to_uppercase();
                 if v(2).is_empty() {
-                    return Err("Nuovo vincolo: indica le colonne (o la condizione per CHECK)".into());
+                    return Err(t!("schema_edit.new_constraint_columns").to_string());
                 }
                 match ty.as_str() {
                     "PRIMARY KEY" | "UNIQUE" | "CHECK" => {
                         adds.push(format!("ALTER TABLE {t} ADD{} {ty} ({})", named(v(0)), v(2)));
                     }
-                    _ => return Err("Nuovo vincolo: Tipo deve essere PRIMARY KEY, UNIQUE o CHECK".into()),
+                    _ => return Err(t!("schema_edit.new_constraint_type").to_string()),
                 }
             }
             Section::ForeignKeys => {
                 if v(1).is_empty() || v(2).is_empty() {
-                    return Err("Nuova foreign key: servono colonne e tabella riferita".into());
+                    return Err(t!("schema_edit.new_fk_required").to_string());
                 }
                 let refcols = if v(3).is_empty() { String::new() } else { format!(" ({})", v(3)) };
                 let rule = match v(4).to_uppercase().as_str() {
@@ -220,7 +221,7 @@ pub fn build(
             }
             Section::Indexes => {
                 if v(0).is_empty() || v(3).is_empty() {
-                    return Err("Nuovo indice: servono nome e colonne".into());
+                    return Err(t!("schema_edit.new_index_required").to_string());
                 }
                 let uniq = if v(2).to_uppercase().starts_with("UNIQUE") { "UNIQUE " } else { "" };
                 adds.push(format!("CREATE {uniq}INDEX {} ON {t} ({})", q(&v(0)), v(3)));

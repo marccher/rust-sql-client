@@ -9,7 +9,7 @@ Lingua dell'interfaccia e delle risposte: italiano.
 ```
 cargo build --release          # sempre release: la debug usa ~550 MB
 cargo run --release
-cargo test --release           # sql_split, completion, credenziali, edit, schema_edit, timestamp, export, tree, pool, sdo, editor_tools
+cargo test --release           # 40 test (sql_split, completion, credenziali, edit, schema_edit, timestamp, export, tree, pool, sdo, editor_tools)
 ```
 
 - Non testare mai contro DB reali senza che l'utente lo sappia: i login falliti possono bloccare l'account.
@@ -184,4 +184,6 @@ Dipendenze aggiunte al vendor: `des`, `sha1`. La copia locale non riceve aggiorn
 - **Geometrie Oracle (SDO_GEOMETRY)**: `oracle::kind_of` classifica `SDO_GEOMETRY`/`OBJECT` come `Kind::Geometry`; `read_cell` (ora con `&mut Row`, serve `take`) legge l'oggetto e `geometry_wkt` ne estrae `SDO_GTYPE`, `SDO_SRID`, `SDO_POINT`, `SDO_ELEM_INFO`, `SDO_ORDINATES`; `sdo::to_wkt` li converte in testo `SRID=n;WKT` (POINT, LINESTRING, POLYGON, multi-geometrie; rettangoli a 2 angoli espansi a 5 vertici). Altri tipi oggetto mostrano `<oggetto NOME>`; se non leggibile `<non leggibile>`. Cella in sola lettura come testo.
 - **Finestra valore**: se il testo è JSON valido (oggetto o array) compare il bottone **{ } Formatta JSON**, che lo riscrive indentato con `serde_json::to_string_pretty` (poi ✔ Applica per salvarlo nello staging).
 - **Revisione driver**: `vendor/oracledb.patch` contiene le differenze tra `vendor/oracledb` e il crate originale; `REVIEW.md` raccoglie la revisione del codice.
+- **Multilingua (it/en/fr)**: `rust-i18n` (`rust_i18n::i18n!("locales", fallback = "en")` in `main.rs`, `use rust_i18n::t;`, nel codice `t!("chiave")`, parametri `%{n}`). Un solo file per lingua con le stesse chiavi (`locales/it.yml`, `en.yml`, `fr.yml`), chiavi con prefisso del modulo (`app.`, `navigator.`, `conn_dialog.`, ...). Per aggiungere una lingua: nuovo `locales/<codice>.yml` e una voce in `LANGUAGES` (`app.rs`). Menu **🌐 IT/EN/FR** nella barra dei tab, effetto immediato; lingua salvata in `workspace.json` (`lang`), al primo avvio presa dal sistema (`sys-locale`, altrimenti en). Non tradotti: SQL, messaggi del server Oracle, query Admin di default. Il bottone del tema mostra solo l'icona (☀/🌙) con tooltip tradotto.
+- **Suggerimento tastiera**: nelle barre della griglia/schede struttura il testo lungo delle scorciatoie è un `(?)` con tooltip (`app.keys_hint*`). Il ritardo dei tooltip è 0,1 s (`tooltip_delay` in `apply_theme`, default egui 0,5 s).
 - **Export CSV**: separatore `;` (`csv_line`); `csv_field` mette tra virgolette i campi che contengono `,`, `;`, virgolette, a capo o spazi ai bordi.

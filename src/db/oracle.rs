@@ -1,4 +1,5 @@
 use crate::sql_split;
+use rust_i18n::t;
 use super::sdo;
 use super::{CellValue, ConnectionConfig, DbConnection, DbError, QueryResult};
 
@@ -191,7 +192,7 @@ impl OracleConnection {
                 .set_connect_string(&connect_string)
                 .and_then(oracledb::connect)
         })
-        .map_err(|_| DbError::Connection("errore interno del driver durante la connessione".into()))?
+        .map_err(|_| DbError::Connection(t!("oracle.driver_internal_error").to_string()))?
         .map_err(|e| DbError::Connection(e.to_string()))?;
 
         let conn_interrupt = conn
@@ -212,7 +213,7 @@ impl OracleConnection {
             match r {
                 Ok(Some(v)) => f(v),
                 Ok(None) => CellValue::Null,
-                Err(_) => CellValue::Text("<non leggibile>".into()),
+                Err(_) => CellValue::Text(t!("oracle.unreadable").to_string()),
             }
         }
 
@@ -233,13 +234,13 @@ impl OracleConnection {
             Kind::Geometry => cell(row.take::<Option<oracledb::DbObject>>(i), |mut g| {
                 let name = g.object_type().name().to_string();
                 CellValue::Text(if name == "SDO_GEOMETRY" {
-                    geometry_wkt(&mut g).unwrap_or_else(|| "<non leggibile>".into())
+                    geometry_wkt(&mut g).unwrap_or_else(|| t!("oracle.unreadable").to_string())
                 } else {
-                    format!("<oggetto {name}>")
+                    t!("oracle.object", name = name).to_string()
                 })
             }),
             Kind::Binary => cell(row.get::<Option<Vec<u8>>>(i), |b| {
-                CellValue::Text(format!("<{} byte>", b.len()))
+                CellValue::Text(t!("oracle.bytes", n = b.len()).to_string())
             }),
         }
     }
@@ -319,7 +320,7 @@ impl OracleConnection {
 
         let word = sql_split::first_word(sql);
         let message = match word.as_str() {
-            "INSERT" | "UPDATE" | "DELETE" | "MERGE" => format!("{affected} righe interessate"),
+            "INSERT" | "UPDATE" | "DELETE" | "MERGE" => t!("oracle.rows_affected", n = affected).to_string(),
             _ => "Istruzione eseguita".to_string(),
         };
         Ok(QueryResult {

@@ -1,3 +1,4 @@
+use rust_i18n::t;
 use crate::db::{Interrupter, QueryResult};
 use crate::edit::{EditCell, Edits};
 use std::collections::HashMap;
@@ -32,17 +33,18 @@ pub enum Section {
 }
 
 impl Section {
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Section::Data => "Dati",
-            Section::Columns => "Colonne",
-            Section::Constraints => "Vincoli",
-            Section::ForeignKeys => "Foreign keys",
-            Section::References => "Riferimenti",
-            Section::Triggers => "Trigger",
-            Section::Indexes => "Indici",
-            Section::Ddl => "DDL",
+            Section::Data => t!("tab.data"),
+            Section::Columns => t!("tab.columns"),
+            Section::Constraints => t!("tab.constraints"),
+            Section::ForeignKeys => t!("tab.foreign_keys"),
+            Section::References => t!("tab.references"),
+            Section::Triggers => t!("tab.triggers"),
+            Section::Indexes => t!("tab.indexes"),
+            Section::Ddl => t!("tab.ddl"),
         }
+        .to_string()
     }
 }
 

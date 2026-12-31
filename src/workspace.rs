@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use rust_i18n::t;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct SavedTab {
@@ -14,6 +15,9 @@ pub struct Workspace {
     pub active: usize,
     #[serde(default)]
     pub dark: bool,
+    /// Lingua dell'interfaccia ("it", "en"); vuoto = da scegliere dalla lingua di sistema.
+    #[serde(default)]
+    pub lang: String,
     /// Zoom dell'interfaccia (Cmd/Ctrl + e -); 0 = non salvato.
     #[serde(default)]
     pub zoom: f32,
@@ -39,7 +43,7 @@ impl Workspace {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let path = path().ok_or("Cartella di configurazione non trovata")?;
+        let path = path().ok_or_else(|| t!("workspace.no_config_dir").to_string())?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
