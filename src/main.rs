@@ -11,6 +11,7 @@ mod db;
 mod edit;
 mod editor_tools;
 mod export;
+mod find_bar;
 mod navigator;
 mod object_sql;
 mod snippets;

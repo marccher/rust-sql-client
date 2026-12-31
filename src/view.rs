@@ -693,6 +693,9 @@ pub fn show_value_viewer(ui: &mut egui::Ui, tab: &mut QueryTab) {
                 if ui.button(t!("view.copy")).clicked() {
                     copy = true;
                 }
+                if ui.button(t!("app.find")).on_hover_text(t!("app.find_tip")).clicked() {
+                    v.find.open(&v.text, v.caret.selection);
+                }
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(&v.text)
                     && (json.is_object() || json.is_array())
                     && ui.button(t!("view.format_json")).clicked()
@@ -708,23 +711,33 @@ pub fn show_value_viewer(ui: &mut egui::Ui, tab: &mut QueryTab) {
                 ));
             });
             ui.separator();
+            let (open_find, step) = crate::find_bar::keys(ui);
+            if open_find {
+                v.find.open(&v.text, v.caret.selection);
+            }
+            let mut matches = v.find.bar(ui, &v.text, &v.caret, step, v.editable);
+            if v.editable && v.find.apply_replace(&mut v.text, &mut v.caret) {
+                matches = crate::editor_tools::find_all(&v.text, &v.find.text, v.find.match_case);
+            }
             egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
                 let edit = egui::TextEdit::multiline(&mut v.text)
                     .font(egui::TextStyle::Monospace)
                     .desired_width(f32::INFINITY)
                     .desired_rows(20)
                     .interactive(true);
-                if v.editable {
-                    ui.add(edit);
+                let output = if v.editable {
+                    edit.show(ui)
                 } else {
                     // &str come buffer: selezionabile e copiabile, ma non modificabile.
                     let mut text: &str = &v.text;
-                    ui.add(
-                        egui::TextEdit::multiline(&mut text)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(20),
-                    );
+                    egui::TextEdit::multiline(&mut text)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(20)
+                        .show(ui)
+                };
+                if let Some(rect) = v.find.after(ui, &output, &matches, &mut v.caret) {
+                    ui.scroll_to_rect(rect, None);
                 }
             });
         });

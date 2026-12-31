@@ -156,6 +156,17 @@ impl Store {
         self.root.sort(&|id| names.get(id).cloned().unwrap_or_default());
     }
 
+    /// Sposta una connessione nella cartella indicata (percorso vuoto = radice).
+    pub fn put_in_folder(&mut self, id: u64, path: &[usize]) {
+        self.root.items.retain(|i| *i != id);
+        if let Some(f) = self.root.at_mut(path) {
+            f.items.push(id);
+        } else {
+            self.root.items.push(id);
+        }
+        self.sync();
+    }
+
     /// Modifica le cartelle (nuova, rinomina, elimina: le connessioni contenute tornano in radice).
     pub fn edit_folders(&mut self, f: impl FnOnce(&mut Folder<u64>)) {
         f(&mut self.root);

@@ -74,6 +74,11 @@ impl<T> Folder<T> {
         true
     }
 
+    /// Numero di elementi contenuti, a tutti i livelli.
+    pub fn count(&self) -> usize {
+        self.items.len() + self.folders.iter().map(Self::count).sum::<usize>()
+    }
+
     pub fn remove_folder(&mut self, path: &[usize]) {
         if let Some((&i, parent)) = path.split_last()
             && let Some(f) = self.at_mut(parent)
