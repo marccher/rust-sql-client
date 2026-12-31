@@ -1,3 +1,8 @@
+---
+name: rust-sql-client
+description: Base di conoscenza del client SQL in stile DBeaver per Oracle (Rust, egui/eframe). Usala quando lavori su questo progetto: architettura, funzionalità, driver Oracle vendorizzato, i18n, convenzioni e limiti noti.
+---
+
 # Rust SQL Client (egui) — base di conoscenza del progetto
 
 Client SQL leggero in stile DBeaver per Oracle, scritto in Rust con `egui`/`eframe`.
