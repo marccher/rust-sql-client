@@ -41,6 +41,6 @@ strip = true
 [package.metadata.packager]
 product-name = "Rust SQL Client"
 identifier = "io.github.marccher.rust-sql-client"
-icons = ["icon.png", "icon.icns", "icon.ico"]
+icons = ["icon-512.png", "icon.icns", "icon.ico"]
 out-dir = "dist"
 before-packaging-command = "cargo build --release"
