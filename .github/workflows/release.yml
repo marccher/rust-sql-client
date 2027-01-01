@@ -15,7 +15,7 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            formats: dmg
+            formats: app
           - os: windows-latest
             formats: nsis
           - os: ubuntu-latest
@@ -35,6 +35,16 @@ jobs:
       - run: cargo test --release
       - run: cargo install cargo-packager --locked
       - run: cargo packager --release --formats ${{ matrix.formats }}
+
+      - name: Sign app and build dmg (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          app="dist/Rust SQL Client.app"
+          xattr -cr "$app"
+          codesign --force --deep -s - "$app"
+          codesign --verify --deep --strict "$app"
+          hdiutil create -volname "Rust SQL Client" -srcfolder "$app" -ov -format UDZO "dist/Rust_SQL_Client_$(uname -m).dmg"
+          rm -rf "$app"
 
       - uses: actions/upload-artifact@v4
         with:

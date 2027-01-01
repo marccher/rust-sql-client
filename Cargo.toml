@@ -44,7 +44,3 @@ identifier = "io.github.marccher.rust-sql-client"
 icons = ["icon-512.png", "icon.icns", "icon.ico"]
 out-dir = "dist"
 before-packaging-command = "cargo build --release"
-
-# Firma ad-hoc (senza account Apple): senza, su Apple Silicon l'app risulta "danneggiata".
-[package.metadata.packager.macos]
-signing-identity = "-"
