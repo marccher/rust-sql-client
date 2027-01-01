@@ -51,7 +51,16 @@ The goals are a small memory footprint (about 100–120 MB in release with wgpu)
 - [Rust](https://rustup.rs/) (edition 2024, a recent stable toolchain).
 - Network access to an Oracle database. No client libraries needed.
 
+## Download
+
+Installers for macOS, Windows and Linux are published on the [Releases page](https://github.com/marccher/rust-sql-client/releases).
+
 ## Build and run
+
+```bash
+git clone https://github.com/marccher/rust-sql-client.git
+cd rust-sql-client
+```
 
 Always use release builds: the debug build uses a lot of memory (~550 MB).
 
