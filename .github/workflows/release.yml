@@ -19,7 +19,7 @@ jobs:
           - os: windows-latest
             formats: nsis
           - os: ubuntu-latest
-            formats: appimage,deb
+            formats: deb
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
