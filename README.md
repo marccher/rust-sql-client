@@ -12,6 +12,7 @@ The goals are a small memory footprint (about 100–120 MB in release with wgpu)
 - Multi-statement SQL editor with syntax highlighting. `Cmd/Ctrl+Enter` runs the statement under the cursor or the selection.
 - Statements are split on `;` or on an empty line. PL/SQL blocks end with a `/` line.
 - Autocompletion (`Ctrl+Space` or `.`): tables after `FROM`/`JOIN`/`UPDATE`/`INTO`, columns after `alias.`, tables after `schema.`.
+- Run a whole **script** (or the selected statements) with **▶▶ Script** / `Alt+X`: statements run in order, stopping at the first error; the result of the last one is shown.
 - SQL formatter.
 - Search and replace (`Cmd/Ctrl+F`, `Cmd/Ctrl+G`/`F3` for next), shared with the cell value viewer and the DDL view (replace is disabled for read-only text).
 - Query tabs: drag to reorder, restored on restart, scroll/menu/arrows in the tab bar.
@@ -43,7 +44,7 @@ The goals are a small memory footprint (about 100–120 MB in release with wgpu)
 
 ### Interface
 - Light and dark themes in DBeaver style, persistent zoom (`Cmd/Ctrl` + `+` / `−`).
-- Multilingual UI: **Italian, English, French** (system language detected at first start, selectable from the 🌐 menu in the tab bar).
+- Multilingual UI: **Italian, English, French, Friulian, Venetian** (system language detected at first start, selectable from the 🌐 menu in the tab bar).
 
 ## Requirements
 
@@ -103,7 +104,7 @@ On first start, if `connections.json` does not exist, the variables `ORA_HOST`, 
 | `src/completion*.rs`, `src/sql_split.rs`, `src/object_sql.rs` | Autocompletion, statement splitting, SQL for metadata/DDL |
 | `src/schema_edit.rs`, `src/edit.rs` | Table structure and data editing |
 | `src/db/` | `DbConnection` trait, connection pool, Oracle driver glue, `SDO_GEOMETRY` → WKT |
-| `locales/{it,en,fr}.yml` | Translations (`rust-i18n`, one file per language, identical keys) |
+| `locales/{it,en,fr,fur,vec}.yml` | Translations (`rust-i18n`, one file per language, identical keys) |
 | `vendor/oracledb/` | Local, patched copy of the Oracle thin driver |
 
 ### Adding a language

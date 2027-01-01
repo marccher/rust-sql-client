@@ -46,6 +46,8 @@ const FONT_SIZE: f32 = 13.0;
 
 enum Action {
     Run(String),
+    /// Script: gli statement si eseguono in ordine, il risultato mostrato è quello dell'ultimo.
+    Script(Vec<String>),
     /// Riesegue l'ultima query mantenendo l'ordinamento.
     Resort,
     LoadMore,
@@ -315,6 +317,7 @@ impl SqlClientApp {
             return;
         }
         let sql = tab.executed_sql.clone();
+        let script = std::mem::take(&mut tab.script);
         let conn = tab.conn;
         let pool = match self.pool_for(conn) {
             Ok(p) => p,
@@ -352,6 +355,17 @@ impl SqlClientApp {
                     return Err(DbError::Query("interrotta".into()));
                 }
                 *cancel.lock().unwrap() = conn.interrupter();
+                for (i, stmt) in script.iter().enumerate() {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Err(DbError::Query("interrotta".into()));
+                    }
+                    let page = conn.execute_query(stmt, 0, PAGE_SIZE).map_err(|e| {
+                        DbError::Query(t!("app.script_error", n = i + 1, total = script.len() + 1, e = e).to_string())
+                    })?;
+                    if manual && page.message.is_some() {
+                        dirty.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 if want_edit && let Some((table, rewritten)) = edit::rewrite_for_edit(&sql) {
                     match conn.execute_query(&sorted(&rewritten), offset, PAGE_SIZE) {
                         Ok(mut page) => {
@@ -977,7 +991,7 @@ fn install_table_font(ctx: &egui::Context) {
 /// Fissa il tema scelto, ignorando quello del sistema: con `set_visuals`
 /// da solo vale per il tema attivo, che all'avvio può essere diverso.
 /// Lingue dell'interfaccia: codice (file in `locales/`) e nome nella lingua stessa.
-const LANGUAGES: [(&str, &str); 3] = [("it", "Italiano"), ("en", "English"), ("fr", "Français")];
+const LANGUAGES: [(&str, &str); 5] = [("it", "Italiano"), ("en", "English"), ("fr", "Français"), ("fur", "Furlan"), ("vec", "Vèneto")];
 
 fn apply_theme(ctx: &egui::Context, dark: bool) {
     ctx.set_theme(if dark {
@@ -1492,6 +1506,7 @@ impl eframe::App for SqlClientApp {
                         .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
                     let mut run = shortcut && !running;
                     let mut explain = false;
+                    let mut script = ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::X)) && !running;
                     let fmt_key = ui.input_mut(|i| {
                         i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::F)
                     });
@@ -1520,6 +1535,13 @@ impl eframe::App for SqlClientApp {
                             .clicked()
                         {
                             run = true;
+                        }
+                        if ui
+                            .add_enabled(!running, egui::Button::new(format!("▶▶ {}", t!("app.script"))))
+                            .on_hover_text(t!("app.script_tip"))
+                            .clicked()
+                        {
+                            script = true;
                         }
                         if ui
                             .add_enabled(!running, egui::Button::new(t!("app.plan")))
@@ -1686,12 +1708,14 @@ impl eframe::App for SqlClientApp {
                         );
                     }
 
-                    if run || explain {
-                        let sql = match tab.selection {
-                            Some((a, b)) => {
-                                let sel: String = tab.sql.chars().skip(a).take(b - a).collect();
-                                sql_split::clean_selection(&sel)
-                            }
+                    let selected: Option<String> = tab
+                        .selection
+                        .map(|(a, b)| tab.sql.chars().skip(a).take(b - a).collect());
+                    if script || (run && selected.as_deref().is_some_and(|s| sql_split::statements(s).len() > 1)) {
+                        action = Some(Action::Script(sql_split::statements(selected.as_deref().unwrap_or(&tab.sql))));
+                    } else if run || explain {
+                        let sql = match &selected {
+                            Some(sel) => sql_split::clean_selection(sel),
                             None => sql_split::statement_at(&tab.sql, tab.cursor),
                         };
                         if !sql.is_empty() {
@@ -1891,6 +1915,14 @@ impl eframe::App for SqlClientApp {
             Some(Action::Run(sql)) => {
                 self.tabs[tab_idx].sort = None;
                 self.start_query(&ctx, tab_idx, Some(sql));
+            }
+            Some(Action::Script(mut stmts)) => {
+                if let Some(last) = stmts.pop() {
+                    let tab = &mut self.tabs[tab_idx];
+                    tab.sort = None;
+                    tab.script = stmts;
+                    self.start_query(&ctx, tab_idx, Some(last));
+                }
             }
             Some(Action::Resort) => {
                 let sql = self.tabs[tab_idx].executed_sql.clone();
