@@ -26,6 +26,16 @@ pub fn statement_range_at(text: &str, cursor: usize) -> Option<(usize, usize)> {
         .find(|(s, e)| cursor >= *s && cursor <= *e)
 }
 
+/// Tutti gli statement del testo, già ripuliti (per eseguire uno script).
+pub fn statements(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    split_ranges(&chars)
+        .into_iter()
+        .map(|(s, e)| clean(&chars[s..e]))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 pub fn clean_selection(text: &str) -> String {
     clean(&text.chars().collect::<Vec<_>>())
 }
@@ -186,6 +196,15 @@ fn plsql_end(c: &[char], from: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statements_of_script() {
+        let t = "select 1 from dual;\nupdate t set a = 'x;y';\nbegin\n  null;\nend;\n/\nselect 2 from dual";
+        assert_eq!(
+            statements(t),
+            ["select 1 from dual", "update t set a = 'x;y'", "begin\n  null;\nend;", "select 2 from dual"]
+        );
+    }
 
     #[test]
     fn sceglie_lo_statement_sotto_il_cursore() {

@@ -2,6 +2,7 @@
 name = "rust_sql_client"
 version = "0.1.0"
 edition = "2024"
+description = "Lightweight DBeaver-style SQL client for Oracle"
 
 [dependencies]
 eframe = "0.36.2"
@@ -31,3 +32,10 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+
+# Installer con icona per macOS/Windows/Linux: `cargo packager --release`
+[package.metadata.packager]
+product-name = "Rust SQL Client"
+identifier = "io.github.mario-vaccher.rust-sql-client"
+icons = ["icon.png"]
+out-dir = "dist"

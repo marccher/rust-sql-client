@@ -135,6 +135,8 @@ pub struct QueryTab {
     pub prev: Option<(QueryResult, String)>,
     /// Esito dell'ultimo DML eseguito sopra la griglia mantenuta.
     pub dml_msg: Option<String>,
+    /// Statement di uno script da eseguire prima di `executed_sql` (l'ultimo).
+    pub script: Vec<String>,
     pub tx_conn: TxConn,
     /// Numero di operazioni non ancora confermate (0 = nessuna).
     pub dirty: Arc<AtomicUsize>,
@@ -190,6 +192,7 @@ impl QueryTab {
             editor_frac: 2.0 / 3.0,
             prev: None,
             dml_msg: None,
+            script: Vec::new(),
             tx_conn: Arc::new(Mutex::new(None)),
             dirty: Arc::new(AtomicUsize::new(0)),
             edits: Edits::default(),
