@@ -40,3 +40,4 @@ product-name = "Rust SQL Client"
 identifier = "io.github.marccher.rust-sql-client"
 icons = ["icon.png"]
 out-dir = "dist"
+before-packaging-command = "cargo build --release"
