@@ -55,7 +55,13 @@ The goals are a small memory footprint (about 100–120 MB in release with wgpu)
 
 Installers for macOS, Windows and Linux are published on the [Releases page](https://github.com/marccher/rust-sql-client/releases).
 
-**macOS:** the app is not notarized by Apple. On first launch, right-click the app → **Open** and confirm. If macOS still reports the app as damaged, run `xattr -cr "/Applications/Rust SQL Client.app"`.
+### macOS: first launch
+
+The app is signed ad hoc but not notarized by Apple (that requires a paid Apple Developer account), so macOS shows *"Apple cannot verify that it is free of malware"* the first time. You only need to allow it once:
+
+- Right-click the app → **Open** → **Open**, or
+- **System Settings → Privacy & Security**, scroll down and click **Open Anyway**, or
+- from a terminal: `xattr -cr "/Applications/Rust SQL Client.app"`
 
 ## Build and run
 
