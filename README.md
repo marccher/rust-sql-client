@@ -55,13 +55,27 @@ The goals are a small memory footprint (about 100–120 MB in release with wgpu)
 
 Installers for macOS, Windows and Linux are published on the [Releases page](https://github.com/marccher/rust-sql-client/releases).
 
-### macOS: first launch
+### macOS: install and first launch
 
-The app is signed ad hoc but not notarized by Apple (that requires a paid Apple Developer account), so macOS shows *"Apple cannot verify that it is free of malware"* the first time. You only need to allow it once:
+1. Download the `.dmg` from the Releases page and open it.
+2. Drag **Rust SQL Client** onto the **Applications** folder shown in the same window.
+3. Eject the disk image.
+4. Open **Applications**, **right-click** *Rust SQL Client* → **Open** → **Open**.
 
-- Right-click the app → **Open** → **Open**, or
-- **System Settings → Privacy & Security**, scroll down and click **Open Anyway**, or
-- from a terminal: `xattr -cr "/Applications/Rust SQL Client.app"`
+The app is signed ad hoc but not notarized by Apple (that requires a paid Apple Developer account), so macOS shows *"Apple cannot verify that it is free of malware"* the first time. Step 4 is needed only once. If you double-click instead and the app is blocked, either:
+
+- go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**, or
+- run in a terminal: `xattr -cr "/Applications/Rust SQL Client.app"`
+
+### Windows
+
+Run the `...-setup.exe` installer. If SmartScreen warns about an unknown publisher (the installer is not code-signed), click **More info → Run anyway**.
+
+### Linux
+
+```bash
+sudo apt install ./rust-sql-client_<version>_linux-amd64.deb
+```
 
 ## Build and run
 
@@ -85,7 +99,7 @@ cargo install cargo-packager --locked   # once
 scripts/package.sh
 ```
 
-The script builds the installer for the system it runs on and writes it to `dist/`: a `.dmg` on macOS (signed ad hoc), a `.deb` on Linux, an NSIS `.exe` installer on Windows (run it from Git Bash). Name, identifier and icons are configured in `Cargo.toml` (`[package.metadata.packager]`). Release builds for all three systems are produced by the GitHub Action on every `v*` tag.
+The script builds the installer for the system it runs on and writes it to `dist/`: `rust-sql-client_<version>_macos-<arch>.dmg` on macOS (signed ad hoc), `rust-sql-client_<version>_linux-amd64.deb` on Linux, `rust-sql-client_<version>_windows-x64-setup.exe` (NSIS) on Windows (run it from Git Bash). Name, identifier and icons are configured in `Cargo.toml` (`[package.metadata.packager]`). Release builds for all three systems are produced by the GitHub Action on every `v*` tag.
 
 ## Configuration
 

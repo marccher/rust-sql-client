@@ -9,6 +9,9 @@ if ! command -v cargo-packager >/dev/null; then
     exit 1
 fi
 
+version=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f 2)
+name="rust-sql-client_${version}"
+
 case "$(uname -s)" in
     Darwin)
         cargo packager --release --formats app
@@ -17,15 +20,21 @@ case "$(uname -s)" in
         xattr -cr "$app"
         codesign --force --deep -s - "$app"
         codesign --verify --deep --strict "$app"
-        hdiutil create -volname "Rust SQL Client" -srcfolder "$app" -ov -format UDZO \
-            "dist/Rust_SQL_Client_$(uname -m).dmg"
-        rm -rf "$app"
+        # Il dmg contiene l'app e il collegamento ad Applicazioni (si trascina l'una sull'altro).
+        stage=$(mktemp -d)
+        cp -R "$app" "$stage/"
+        ln -s /Applications "$stage/Applications"
+        hdiutil create -volname "Rust SQL Client" -srcfolder "$stage" -ov -format UDZO \
+            "dist/${name}_macos-$(uname -m).dmg"
+        rm -rf "$stage" "$app"
         ;;
     Linux)
         cargo packager --release --formats deb
+        mv dist/*.deb "dist/${name}_linux-amd64.deb"
         ;;
     MINGW* | MSYS* | CYGWIN*)
         cargo packager --release --formats nsis
+        mv dist/*-setup.exe "dist/${name}_windows-x64-setup.exe"
         ;;
     *)
         echo "Sistema non supportato: $(uname -s)" >&2
