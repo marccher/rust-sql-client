@@ -3,11 +3,14 @@
 
 /vendor/oracledb/target/
 
-# Credenziali ORA_*
-.env
-
 # IDE / OS
 .idea/
 .vscode/
 .DS_Store
 /dist
+
+# File locali con credenziali
+.env
+
+# Script locale per installare l'app su macOS
+bundle.sh

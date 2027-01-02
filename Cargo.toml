@@ -1,6 +1,6 @@
 [package]
 name = "rust_sql_client"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 repository = "https://github.com/marccher/rust-sql-client"
 description = "Lightweight DBeaver-style SQL client for Oracle"
@@ -16,7 +16,6 @@ egui_code_editor = "0.4.1"
 # Pinnata: con le beta ogni versione cambia comportamento (la beta.5 ha
 # sistemato il bug "unknown TTC message type" a cursore drenato).
 oracledb = { path = "vendor/oracledb" }
-dotenvy = "0.15"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 dirs = "7.0.0"

@@ -18,14 +18,14 @@ cargo test --release           # 43 test (sql_split, completion, credenziali, ed
 ```
 
 - Non testare mai contro DB reali senza che l'utente lo sappia: i login falliti possono bloccare l'account.
-- Per provare l'avvio senza toccare la config reale: `HOME=/tmp/x ./target/release/rust_sql_client` (da una cartella senza `.env`).
+- Per provare l'avvio senza toccare la config reale: `HOME=/tmp/x ./target/release/rust_sql_client`.
 - Su macOS `sed -i` richiede `''`. Non usare `pkill`: usare `kill <PID>`.
 
 ## Struttura (`src/`)
 
 | File | Ruolo |
 |---|---|
-| `main.rs` | Entry point, carica `.env` (solo per l'import iniziale), lancia eframe |
+| `main.rs` | Entry point, lancia eframe |
 | `app.rs` | Orchestrazione: layout, tab, sessioni, esecuzione query, caricamenti ausiliari, salvataggio workspace |
 | `tab.rs` | `QueryTab`, `TabKind` (Query/Object), `Section`, `ValueViewer`, `SchemaState`, `PAGE_SIZE = 200` |
 | `edit.rs` | Modifica dei risultati: `Edits`, `EditCell`, `GridEdit`, `rewrite_for_edit` (SELECT → SELECT con ROWID), `build_statements` (INSERT/UPDATE/DELETE), letterali SQL |
@@ -45,6 +45,7 @@ cargo test --release           # 43 test (sql_split, completion, credenziali, ed
 | `object_sql.rs` | SQL per dati, colonne, vincoli, FK, riferimenti, trigger, indici, DDL/sorgente |
 | `sql_split.rs` | Separazione degli statement, rilevamento PL/SQL |
 | `db/` | Trait `DbConnection` (execute_query, set_autocommit, commit, rollback, interrupter), `QueryResult`, pool (`pool.rs`), driver Oracle (`oracle.rs`), conversione SDO_GEOMETRY → WKT (`sdo.rs`) |
+| `scripts/package.sh` | Crea l'installer per il sistema corrente con `cargo-packager` (macOS: `.app` firmata ad-hoc + `.dmg`; Linux: `.deb`; Windows: NSIS da Git Bash). Usato anche da `.github/workflows/release.yml` (tag `v*`); configurazione in `[package.metadata.packager]` di `Cargo.toml` |
 | `vendor/oracledb/` | Copia locale e modificata del driver Oracle thin (vedi sotto) |
 
 ## Funzionalità implementate
@@ -62,7 +63,7 @@ cargo test --release           # 43 test (sql_split, completion, credenziali, ed
 - **Tab di query**: nome = nome della connessione (con `(1)`, `(2)` se più tab sulla stessa); testo SQL, connessione, tab attivo e tema salvati e ripristinati.
 - **Barra dei tab**: i controlli a destra (tema) hanno sempre il loro spazio; i tab stanno in una `ScrollArea` orizzontale (senza barra) e scorrono da soli fino al tab attivo quando cambia. Menu **⏷** con l'elenco di tutti i tab; niente bottoni "Connessioni…" e "+" (si usa il navigatore). Cliccando un tab questo prende il focus: con il focus **←/→** passano al tab precedente/successivo (il focus segue il tab, via `focus_tab` in temp data). Tab/Maiusc+Tab NON sono gestiti (saltavano 2 tab per via di ×); la **×** usa `Sense::CLICK` (non focalizzabile) ed è associata al suo tab.
 - **Barra sopra l'editor**: nessuna combo della connessione nel tab (la connessione si sceglie dal navigatore); la barra va a capo (`horizontal_wrapped`) così lo stato/errore di esecuzione non viene tagliato quando si restringe la finestra.
-- **Icona finestra**: `icon.png` è incorporata con `include_bytes!` e impostata in `main.rs` con `eframe::icon_data::from_png_bytes` (tutte le piattaforme; se il PNG non si carica si usa l'icona di default). `bundle.sh` la usa anche per l'`.icns` macOS.
+- **Icona finestra**: `icon.png` è incorporata con `include_bytes!` e impostata in `main.rs` con `eframe::icon_data::from_png_bytes` (tutte le piattaforme; se il PNG non si carica si usa l'icona di default). L'icona dell'installer viene da `icon-512.png`, `icon.icns` e `icon.ico` (lista unica `icons` del packager); `build.rs` incorpora `icon.ico` nell'`.exe` Windows (`winresource`) e `main.rs` nasconde la console su Windows.
 - **Colore della connessione**: `SavedConnection::color: Option<[u8; 3]>` (`#[serde(default)]`, compatibile con i file esistenti; `egui_color()` lo converte). Nel pannello Connessioni riga "Colore": checkbox (default rosso `215,128,134`), selettore e quadratini di scelta rapida con i colori già usati da altre connessioni (senza doppioni, escluso quello in modifica). Usato da: nome nel navigatore; sfondo dei tab della connessione (`Button::fill`: colore pieno se selezionato, `gamma_multiply(0.5)` altrimenti; senza colore resta lo stile normale); bordo di 4 px intorno all'editor (`egui::Frame` con `inner_margin(0.0)` dentro `CodeEditor`; il `Panel::top` dell'editor usa `Frame::NONE` perché è già dentro il margine del `CentralPanel`).
 - **Ordinamento colonne (lato database)**: ogni intestazione della griglia ha a destra un'icona (due triangoli disegnati con `Shape::convex_polygon`, i glifi ▲▼ non sono nel font) che cicla asc → desc → nessuno. `QueryTab::sort: Option<(colonna, crescente)>`; il click lancia `Action::Resort`, che riesegue `executed_sql` e in `start_query` avvolge la query (anche quella riscritta per ROWID) in `SELECT * FROM (...) ORDER BY "COL" ASC|DESC`, quindi ordina tutte le righe e non solo la pagina. `Action::Run` (Esegui) azzera `sort`; `Resort` lo mantiene (anche per il `rerun` dopo un salvataggio). Solo nella griglia dei risultati (`render_results_table(.., sort)`; `None` nelle schede struttura). Limiti: le modifiche non salvate si perdono al riordino; join con colonne omonime danno ORA-00918.
 - **Zoom**: lo zoom egui (Cmd/Ctrl + e −) è salvato in `workspace.json` e ripristinato all'avvio.
@@ -120,7 +121,6 @@ macOS `~/Library/Application Support/rust-sql-client/`, Windows `%APPDATA%\rust-
 - `credentials.json` + `credentials.key` — password cifrate AES-256-GCM, chiave casuale con permessi 0600 (come DBeaver: protegge da letture casuali, non da chi ha accesso alla cartella)
 - `workspace.json` — tab di query, tab attivo, tema, zoom dell'interfaccia (`zoom`, da Cmd/Ctrl + e −; valori fuori da 0.5–4.0 ignorati)
 
-Al primo avvio (senza `connections.json`) le variabili `ORA_HOST/PORT/SERVICE/USER/PASSWORD` del `.env` vengono importate come connessione.
 
 **Password**: `connections.rs` ha `enum Backend { File, Keyring }` con `const BACKEND = Backend::File`. Il backend Keyring (macOS Keychain / Windows Credential Manager / Linux Secret Service, crate `keyring`) è tenuto pronto ma **disattivato**: su macOS chiedeva la password a ogni avvio. Nessuna migrazione automatica dal Keychain.
 
@@ -169,7 +169,7 @@ Dipendenze aggiunte al vendor: `des`, `sha1`. La copia locale non riceve aggiorn
 ## Cronologia delle decisioni principali
 
 1. Memoria: la build debug usava ~550 MB, la release ~120 MB; si è confermato wgpu.
-2. `.gitignore`: `/target`, `.env`, `.idea/`, `.vscode/`, `.DS_Store`.
+2. `.gitignore`: `/target`, `.idea/`, `.vscode/`, `.DS_Store`.
 3. UI → stile DBeaver (chiaro/scuro, griglia, record, CLOB, autocompletamento, DML/DDL).
 4. Gestione connessioni con finestre, albero schema, tab oggetto; password prima nel Keychain, poi su file cifrato.
 5. Problema di login su un DB: causa = verifier 10G non supportato dal driver → vendor + patch (prima tentativo con chiave DES pura fallito: serviva la derivazione PBKDF2, scoperta confrontando con `go-ora`, che si connetteva con la stessa password).

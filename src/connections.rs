@@ -55,8 +55,6 @@ fn store_path() -> Option<PathBuf> {
 }
 
 impl Store {
-    /// Prima esecuzione (file assente): importa le variabili ORA_* se ci sono,
-    /// così chi usava il .env non perde la connessione.
     pub fn load() -> Self {
         let mut store = Self::read();
         store.sync();
@@ -71,37 +69,10 @@ impl Store {
         {
             return store;
         }
-        let mut store = Store {
+        Store {
             next_id: 1,
             ..Default::default()
-        };
-        if path.is_some_and(|p| !p.exists()) {
-            store.import_env();
         }
-        store
-    }
-
-    fn import_env(&mut self) {
-        let Ok(host) = std::env::var("ORA_HOST") else {
-            return;
-        };
-        let conn = SavedConnection {
-            id: self.alloc_id(),
-            name: format!("{host} (.env)"),
-            host,
-            port: std::env::var("ORA_PORT")
-                .ok()
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(1521),
-            service_name: std::env::var("ORA_SERVICE").unwrap_or_default(),
-            username: std::env::var("ORA_USER").unwrap_or_default(),
-            color: None,
-        };
-        if let Ok(pw) = std::env::var("ORA_PASSWORD") {
-            let _ = set_password(conn.id, &pw);
-        }
-        self.connections.push(conn);
-        let _ = self.save();
     }
 
     pub fn alloc_id(&mut self) -> u64 {

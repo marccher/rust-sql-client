@@ -78,13 +78,14 @@ cargo build --release   # build only
 cargo test --release    # run the unit tests
 ```
 
-### macOS app bundle
+### Installer
 
 ```bash
-./bundle.sh
+cargo install cargo-packager --locked   # once
+scripts/package.sh
 ```
 
-Builds the release binary and installs a `.app` bundle in `~/Applications`, using `icon.png` as icon. Edit `APP_NAME` and `BUNDLE_ID` at the top of the script first.
+The script builds the installer for the system it runs on and writes it to `dist/`: a `.dmg` on macOS (signed ad hoc), a `.deb` on Linux, an NSIS `.exe` installer on Windows (run it from Git Bash). Name, identifier and icons are configured in `Cargo.toml` (`[package.metadata.packager]`). Release builds for all three systems are produced by the GitHub Action on every `v*` tag.
 
 ## Configuration
 
@@ -105,7 +106,6 @@ Settings are stored in:
 
 Passwords are protected against casual reading, not against someone who has access to the whole folder (same approach as DBeaver). An OS keyring backend (macOS Keychain, Windows Credential Manager, Secret Service) is implemented in `connections.rs` and can be enabled by changing `BACKEND`.
 
-On first start, if `connections.json` does not exist, the variables `ORA_HOST`, `ORA_PORT`, `ORA_SERVICE`, `ORA_USER`, `ORA_PASSWORD` (also from a `.env` file) are imported as a connection.
 
 ## Project layout
 

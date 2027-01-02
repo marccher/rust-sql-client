@@ -28,10 +28,6 @@ mod workspace;
 
 
 fn main() -> eframe::Result<()> {
-    // .env opzionale: alla prima esecuzione le variabili ORA_* vengono importate
-    // come connessione salvata; poi si gestisce tutto dalla finestra Connessioni.
-    dotenvy::dotenv().ok();
-
     let mut viewport = egui::ViewportBuilder::default().with_inner_size([1150.0, 720.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../icon.png")) {
         viewport = viewport.with_icon(icon);
