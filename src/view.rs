@@ -581,6 +581,11 @@ pub fn render_record(
     use_table_font(ui);
     let row = &result.rows[row_idx];
     ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+    // Larghezza del tag più largo: i nomi dei campi partono tutti dallo stesso punto
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    let tag_w = (0..result.columns.len())
+        .map(|i| ui.painter().layout_no_wrap(type_tag(result, i).to_string(), small.clone(), pal.header_text).size().x)
+        .fold(0.0, f32::max);
     TableBuilder::new(ui)
         .sense(egui::Sense::click())
         .resizable(true)
@@ -603,15 +608,22 @@ pub fn render_record(
                 r.col(|ui| {
                     grid_cell(ui, Some(pal.header_bg));
                     ui.add_space(6.0);
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(type_tag(result, i))
-                                .small()
-                                .color(egui::Color32::from_rgb(0x3b, 0x86, 0xc6)),
-                        )
-                        .selectable(false),
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(tag_w, 20.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_width(tag_w);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(type_tag(result, i))
+                                        .small()
+                                        .color(egui::Color32::from_rgb(0x3b, 0x86, 0xc6)),
+                                )
+                                .selectable(false),
+                            );
+                        },
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(result.columns[i].as_str()).color(pal.header_text),

@@ -77,6 +77,7 @@ pub struct SqlClientApp {
     dark: bool,
     completion: Option<Popup>,
     last_saved: Workspace,
+    about: crate::about::About,
 }
 
 impl SqlClientApp {
@@ -130,6 +131,7 @@ impl SqlClientApp {
         }
 
         Self {
+            about: Default::default(),
             tabs,
             active_tab,
             next_tab_id,
@@ -1315,6 +1317,8 @@ impl eframe::App for SqlClientApp {
                 // Prima i controlli a destra, poi i tab nello spazio rimasto
                 // (con scroll orizzontale) così non finiscono sotto i bottoni.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Bottoni impostazioni ravvicinati: si leggono come un gruppo
+                    let spacing = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 1.0);
                     let (icon, hint) = if self.dark {
                         ("☀", t!("theme_light"))
                     } else {
@@ -1323,6 +1327,7 @@ impl eframe::App for SqlClientApp {
                     if ui.button(icon).on_hover_text(hint).clicked() {
                         toggle_theme = true;
                     }
+
                     ui.menu_button(format!("🌐 {}", rust_i18n::locale().to_uppercase()), |ui| {
                         for (code, name) in LANGUAGES {
                             if ui.selectable_label(*rust_i18n::locale() == *code, name).clicked() {
@@ -1333,6 +1338,10 @@ impl eframe::App for SqlClientApp {
                     })
                     .response
                     .on_hover_text(t!("language"));
+                    if ui.button("ℹ").on_hover_text(t!("about.title")).clicked() {
+                        self.about.open();
+                    }
+                    ui.spacing_mut().item_spacing.x = spacing;
                     ui.menu_button("⏷", |ui| {
                         for (i, label) in labels.iter().enumerate() {
                             if ui.selectable_label(i == active, label).clicked() {
@@ -1356,11 +1365,64 @@ impl eframe::App for SqlClientApp {
                                       // tab e × formano un'unica coppia, senza spazio in mezzo
                                       ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 0.0;
-                                        let mut btn = egui::Button::selectable(i == active, label);
-                                        if let Some(c) = tab_colors[i] {
-                                            btn = btn.fill(if i == active { c } else { c.gamma_multiply(0.5) });
+                                        // Tab e × sono un unico widget: un solo riquadro, un solo evidenziato
+                                        let pad = ui.spacing().button_padding;
+                                        let galley = ui.painter().layout_no_wrap(
+                                            label.clone(),
+                                            egui::TextStyle::Button.resolve(ui.style()),
+                                            ui.visuals().text_color(),
+                                        );
+                                        let x_w = 16.0;
+                                        let size = egui::vec2(
+                                            pad.x + galley.size().x + 6.0 + x_w + pad.x * 0.5,
+                                            (galley.size().y + 2.0 * pad.y).max(ui.spacing().interact_size.y),
+                                        );
+                                        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                                        let tab_id = ui.id().with(("tab", i));
+                                        let r = ui.interact(rect, tab_id, egui::Sense::click_and_drag());
+                                        let x_rect = egui::Rect::from_min_size(
+                                            egui::pos2(rect.right() - x_w - pad.x * 0.5, rect.top()),
+                                            egui::vec2(x_w, rect.height()),
+                                        );
+                                        let x_resp = ui.interact(x_rect, tab_id.with("close"), egui::Sense::click());
+                                        let vis = ui.style().interact_selectable(&r, i == active);
+                                        let fill = match tab_colors[i] {
+                                            Some(c) if i == active => c,
+                                            Some(c) => c.gamma_multiply(0.5),
+                                            None if i == active => ui.visuals().selection.bg_fill,
+                                            None if r.hovered() || x_resp.hovered() => ui.visuals().widgets.hovered.weak_bg_fill,
+                                            None => egui::Color32::TRANSPARENT,
+                                        };
+                                        let painter = ui.painter();
+                                        painter.rect_filled(rect, vis.corner_radius, fill);
+                                        if r.has_focus() {
+                                            painter.rect_stroke(
+                                                rect,
+                                                vis.corner_radius,
+                                                ui.visuals().widgets.active.bg_stroke,
+                                                egui::StrokeKind::Inside,
+                                            );
                                         }
-                                        let r = ui.add(btn.sense(egui::Sense::click_and_drag()));
+                                        let text_color = vis.text_color();
+                                        painter.galley(
+                                            egui::pos2(rect.left() + pad.x, rect.center().y - galley.size().y / 2.0),
+                                            galley,
+                                            text_color,
+                                        );
+                                        if x_resp.hovered() {
+                                            painter.rect_filled(
+                                                x_rect.shrink2(egui::vec2(1.0, 4.0)),
+                                                vis.corner_radius,
+                                                ui.visuals().widgets.hovered.bg_fill,
+                                            );
+                                        }
+                                        painter.text(
+                                            x_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "×",
+                                            egui::TextStyle::Button.resolve(ui.style()),
+                                            text_color,
+                                        );
                                         rects.push(r.rect);
                                         if r.drag_stopped() {
                                             dropped = Some(i);
@@ -1368,7 +1430,7 @@ impl eframe::App for SqlClientApp {
                                         if r.dragged() {
                                             dragging = Some(i);
                                         }
-                                        if r.clicked() {
+                                        if r.clicked() && !x_resp.hovered() {
                                             select = Some(i);
                                             r.request_focus();
                                         }
@@ -1398,9 +1460,17 @@ impl eframe::App for SqlClientApp {
                                         if i == active && changed {
                                             r.scroll_to_me(None);
                                         }
-                                        let sense = egui::Sense::CLICK;
-                                        if ui.add(egui::Button::new("×").small().sense(sense)).clicked() {
+                                        if x_resp.clicked() {
                                             close = Some(i);
+                                        }
+                                        if i + 1 < labels.len() {
+                                            // Separatore verticale a metà dello spazio tra due tab
+                                            let x = rect.right() + 4.0;
+                                            ui.painter().vline(
+                                                x,
+                                                rect.y_range(),
+                                                ui.visuals().widgets.noninteractive.bg_stroke,
+                                            );
                                         }
                                       });
                                     }
@@ -1456,6 +1526,7 @@ impl eframe::App for SqlClientApp {
                 );
             });
 
+        self.about.show(&ctx);
         if toggle_theme {
             self.dark = !self.dark;
             apply_theme(&ctx, self.dark);

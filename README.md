@@ -44,6 +44,7 @@ The goals are a small memory footprint (about 100–120 MB in release with wgpu)
 
 ### Interface
 - Light and dark themes in DBeaver style, persistent zoom (`Cmd/Ctrl` + `+` / `−`).
+- About dialog (ℹ in the tab bar) with the version and a link to the repository.
 - Multilingual UI: **Italian, English, French, Friulian, Venetian** (system language detected at first start, selectable from the 🌐 menu in the tab bar).
 
 ## Requirements
