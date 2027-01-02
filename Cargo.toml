@@ -3,6 +3,7 @@ name = "rust_sql_client"
 version = "0.1.2"
 edition = "2024"
 repository = "https://github.com/marccher/rust-sql-client"
+license = "Apache-2.0"
 description = "Lightweight DBeaver-style SQL client for Oracle"
 
 [dependencies]

@@ -6,7 +6,7 @@ description: Base di conoscenza del client SQL in stile DBeaver per Oracle (Rust
 # Rust SQL Client (egui) — base di conoscenza del progetto
 
 Client SQL leggero in stile DBeaver per Oracle, scritto in Rust con `egui`/`eframe`.
-Obiettivo: poca memoria (release ≈ 100–120 MB con wgpu) e comportamento/aspetto come DBeaver.
+Obiettivo: poca memoria (release ≈ 100–120 MB con wgpu), caricamento dei dati più veloce di DBeaver e comportamento/aspetto come DBeaver.
 Lingua dell'interfaccia e delle risposte: italiano.
 
 ## Comandi

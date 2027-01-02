@@ -2,9 +2,7 @@
 
 A lightweight, DBeaver-style SQL client for **Oracle**, written in pure Rust with [`egui`/`eframe`](https://github.com/emilk/egui).
 
-The goals are a small memory footprint (about 100–120 MB in release with wgpu) and a look and feel close to DBeaver. The Oracle driver is a pure-Rust thin driver, so **no Oracle Instant Client is required**.
-
-> Status: early version (`0.1.0`). Tested mainly against Oracle databases using the 10G/12c password verifiers (see [Known limitations](#known-limitations)).
+The goals are a small memory footprint (about 100–120 MB in release with wgpu), faster data loading than DBeaver, and a look and feel close to DBeaver. The Oracle driver is a pure-Rust thin driver, so **no Oracle Instant Client is required**.
 
 ## Features
 
@@ -46,11 +44,6 @@ The goals are a small memory footprint (about 100–120 MB in release with wgpu)
 - Light and dark themes in DBeaver style, persistent zoom (`Cmd/Ctrl` + `+` / `−`).
 - About dialog (ℹ in the tab bar) with the version and a link to the repository.
 - Multilingual UI: **Italian, English, French, Friulian, Venetian** (system language detected at first start, selectable from the 🌐 menu in the tab bar).
-
-## Requirements
-
-- [Rust](https://rustup.rs/) (edition 2024, a recent stable toolchain).
-- Network access to an Oracle database. No client libraries needed.
 
 ## Download
 
@@ -169,4 +162,4 @@ Issues and pull requests are welcome. Please run `cargo test --release` before s
 
 ## License
 
-No license has been chosen yet: add a `LICENSE` file before publishing.
+Licensed under the [Apache License, Version 2.0](LICENSE).
